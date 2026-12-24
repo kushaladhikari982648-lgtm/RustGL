@@ -27,12 +27,13 @@ mod overlay;
 
 use renderer_core::{Backend, BackendKind, Config, GlErrorState};
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::collections::HashMap;
 use std::time::Instant;
 
 
+const GL_INVALID_ENUM: u32 = 0x0500;
 const GL_INVALID_VALUE: u32 = 0x0501;
 const GL_INVALID_OPERATION: u32 = 0x0502;
 const GL_DRAW_BUFFER: u32 = 0x0C01;
@@ -44,30 +45,34 @@ const GL_BACK_LEFT: u32 = 0x0402;
 const GL_BACK: u32 = 0x0405;
 const GL_FRONT: u32 = 0x0404;
 const GL_FRONT_AND_BACK: u32 = 0x0408;
-static SHADER_SOURCE_CACHE: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
-static COMPILE_FAILURES_LOGGED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-static LINK_FAILURES_LOGGED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static SHADER_SOURCE_CACHE: Mutex<Vec<(usize, u32, String)>> = Mutex::new(Vec::new());
+static COMPILE_FAILURES_LOGGED: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+static LINK_FAILURES_LOGGED: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 
-fn log_failure_once(seen: &Mutex<Vec<u32>>, object: u32) -> bool {
+fn log_failure_once(seen: &Mutex<Vec<(usize, u32)>>, object: u32) -> bool {
+    let group = current_gl_share_group_key();
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.contains(&object) {
+    if seen.contains(&(group, object)) {
         false
     } else {
-        seen.push(object);
+        seen.push((group, object));
         true
     }
 }
 
-fn clear_logged_failure(seen: &Mutex<Vec<u32>>, object: u32) {
-    seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| *id != object);
+fn clear_logged_failure(seen: &Mutex<Vec<(usize, u32)>>, object: u32) {
+    let group = current_gl_share_group_key();
+    seen.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen_group, id)| *seen_group != group || *id != object);
 }
 
 fn remember_shader_source(shader: u32, source: String) {
+    let group = current_gl_share_group_key();
     let mut cache = SHADER_SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, old_source)) = cache.iter_mut().find(|(id, _)| *id == shader) {
+    if let Some((_, _, old_source)) = cache.iter_mut().find(|(seen_group, id, _)| *seen_group == group && *id == shader) {
         *old_source = source;
     } else {
-        cache.push((shader, source));
+        cache.push((group, shader, source));
     }
     if cache.len() > 32 {
         cache.remove(0);
@@ -75,8 +80,10 @@ fn remember_shader_source(shader: u32, source: String) {
 }
 
 fn take_shader_source(shader: u32) -> Option<String> {
+    let group = current_gl_share_group_key();
     let mut cache = SHADER_SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.iter().position(|(id, _)| *id == shader).map(|index| cache.remove(index).1)
+    cache.iter().position(|(seen_group, id, _)| *seen_group == group && *id == shader)
+        .map(|index| cache.remove(index).2)
 }
 
 /// Parses the first `<string>:<line>:` location out of a driver info log (`0:15: S0001: ...`).
@@ -123,28 +130,50 @@ fn shader_error_line(info_log: &str) -> Option<usize> {
 
 
 static BACKEND: OnceLock<Box<dyn Backend>> = OnceLock::new();
-static ERRORS: OnceLock<GlErrorState> = OnceLock::new();
+/// Compatibility errors are sticky per GL context, just like driver error flags.
+/// The leaked values keep references returned by `errors()` stable; an EGL handle reuse
+/// clears its old entry in `reset_context_shadows`.
+static ERROR_STATES: Mutex<Vec<(usize, &'static GlErrorState)>> = Mutex::new(Vec::new());
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 fn errors() -> &'static GlErrorState {
-    ERRORS.get_or_init(GlErrorState::default)
+    let context = current_gl_context_key();
+    let mut states = ERROR_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = states
+        .iter()
+        .find(|(seen, _)| *seen == context)
+        .map(|(_, state)| *state)
+    {
+        return state;
+    }
+    let state: &'static GlErrorState = Box::leak(Box::new(GlErrorState::default()));
+    states.push((context, state));
+    state
 }
 
-/// Current GL_ARRAY_BUFFER binding (client-array pointers capture it, per GL semantics).
-/// Shadow of the `GL_ARRAY_BUFFER` binding.
-///
-/// `GL_ARRAY_BUFFER` is global context state (it is *not* part of vertex-array-object
-/// state, unlike `GL_ELEMENT_ARRAY_BUFFER`), so mirroring it here is safe. This removes a
-/// `glGetIntegerv` round-trip from every client-array pointer call on the fixed-function
-/// path.
-static ARRAY_BUFFER_BINDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Per-context shadow of `GL_ARRAY_BUFFER` (client-array pointers capture it, per GL
+/// semantics). The binding is context-global rather than VAO state, so a keyed shadow avoids
+/// the `glGetIntegerv` round-trip without leaking a binding across EGL context switches.
+static ARRAY_BUFFER_BINDINGS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 
 fn set_array_buffer_binding(v: u32) {
-    ARRAY_BUFFER_BINDING.store(v, std::sync::atomic::Ordering::Relaxed);
+    let context = current_gl_context_key();
+    let mut bindings = ARRAY_BUFFER_BINDINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, binding)) = bindings.iter_mut().find(|(seen, _)| *seen == context) {
+        *binding = v;
+    } else {
+        bindings.push((context, v));
+    }
 }
 
 pub(crate) fn current_array_buffer() -> u32 {
-    ARRAY_BUFFER_BINDING.load(std::sync::atomic::Ordering::Relaxed)
+    let context = current_gl_context_key();
+    ARRAY_BUFFER_BINDINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(seen, _)| *seen == context)
+        .map_or(0, |(_, binding)| *binding)
 }
 
 
@@ -532,10 +561,11 @@ const GL_MAJOR_VERSION: u32 = 0x821B;
 const GL_MINOR_VERSION: u32 = 0x821C;
 pub(crate) const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 
-/// The widest claim the layer ever makes, and the one an OpenGL ES 3.2 driver underneath
-/// can actually back.
-static SPOOF_VERSION: &[u8] = b"4.5 (Core Profile) RustGL\0";
-static SPOOF_GLSL: &[u8] = b"4.50\0";
+/// A conservative provisional claim used only before a live context can be probed. Do not
+/// claim 4.5 here: a version query made before `eglMakeCurrent` must not make the game select
+/// compute/image paths that an as-yet-unseen Mali or other GLES driver may not support.
+static FALLBACK_VERSION: &[u8] = b"3.3 (Core Profile) RustGL\0";
+static FALLBACK_GLSL: &[u8] = b"3.30\0";
 
 /// Whether the layer reports a compatibility version at all. Always on - it is the number
 /// it reports that varies, see [`claimed_version`].
@@ -557,14 +587,41 @@ fn spoof_gl() -> bool {
 /// Claiming 4.5 unconditionally is what this did before, and it is an ES 3.0 or ES 3.1
 /// driver that pays for it: the game asks for compute shaders, image load/store or
 /// indirect draws the driver cannot do, and what comes back is a program that will not
-/// build, or an entry point that is not there. Older Mali parts are exactly those drivers,
-/// which is how the same build can work on an Adreno and fail on a Mali.
+/// build, or an entry point that is not there. Some older Mali parts report ES 3.0/3.1, so
+/// this is one plausible way the same build can work on PowerVR and fail on Mali; a device
+/// log is still needed to confirm the cause of any individual report.
 fn claimed_version() -> (i32, i32, &'static [u8], &'static [u8]) {
+    // Escape hatch for triage: RENDERER_GL_VERSION=33 or 43 forces a lower claim without
+    // a rebuild, which is how you find out whether a game that reports a failed OpenGL
+    // path is objecting to the version or to something underneath it.
+    if let Ok(forced) = std::env::var("RENDERER_GL_VERSION") {
+        let claim = match forced.as_str() {
+            "45" | "4.5" => Some((4, 5, b"4.5 (Core Profile) RustGL\0".as_slice(), b"4.50\0".as_slice())),
+            "43" | "4.3" => Some((4, 3, b"4.3 (Core Profile) RustGL\0".as_slice(), b"4.30\0".as_slice())),
+            "33" | "3.3" => Some((3, 3, b"3.3 (Core Profile) RustGL\0".as_slice(), b"3.30\0".as_slice())),
+            _ => None,
+        };
+        if let Some(claim) = claim {
+            static FORCED_ONCE: OnceLock<()> = OnceLock::new();
+            if FORCED_ONCE.set(()).is_ok() {
+                log(&format!(
+                    "[GLCompat] RENDERER_GL_VERSION={forced}: claiming GL {}.{} regardless of the driver",
+                    claim.0, claim.1
+                ));
+            }
+            return claim;
+        }
+    }
     let caps = gles3::caps();
     if !caps.valid {
-        // Nothing has been measured yet - no context has been current. Guessing downwards
-        // would understate a driver that is about to report 3.2, so keep the widest claim.
-        return (4, 5, SPOOF_VERSION, SPOOF_GLSL);
+        // The first query can arrive before the launcher has made a context current. Keep a
+        // conservative ES 3.0-compatible claim until `eglMakeCurrent` invalidates the pending
+        // probe and a later call can measure the real driver; never overstate an unseen GPU.
+        static WAITING_ONCE: AtomicBool = AtomicBool::new(false);
+        if !WAITING_ONCE.swap(true, Ordering::Relaxed) {
+            log("[GLCompat] GLES capability probe is not ready; temporarily claiming GL 3.3 / GLSL 3.30 until a context is current");
+        }
+        return (3, 3, FALLBACK_VERSION, FALLBACK_GLSL);
     }
     let claim = match (caps.es_major, caps.es_minor) {
         (major, minor) if (major, minor) >= (3, 2) => {
@@ -626,13 +683,16 @@ fn gles_driver() -> Option<&'static GlesDriver> {
 }
 
 /// Whether the current driver context is OpenGL ES, which decides whether desktop GLSL is
-/// rewritten to GLSL ES 3.00 or to desktop GLSL targeting GL 4.5 core (GLSL 4.50).
-///
-/// Probed once from the real driver's `GL_VERSION` string (never the spoofed one): ES
-/// drivers report "OpenGL ES 3.x ...", desktop drivers report "<major>.<minor> (Core
-/// Profile) ...". Cached for the lifetime of the process — the shader target is tied to the
-/// driver library, not to individual contexts.
-static SHADER_TRANSLATION_IS_ES: OnceLock<bool> = OnceLock::new();
+/// rewritten to GLSL ES 3.00 or to desktop GLSL targeting GL 4.5 core (GLSL 4.50). Read the
+/// current context's capability snapshot rather than freezing the first context's API choice
+/// process-wide; contexts can have different EGL handles and version strings.
+fn shader_target_is_es_from_caps(caps: &gles3::GlesCapabilities) -> bool {
+    !caps.valid || caps.version_string.trim_start().starts_with("OpenGL ES")
+}
+
+fn current_shader_target_is_es() -> bool {
+    shader_target_is_es_from_caps(gles3::caps())
+}
 
 /// True when shaders must be rewritten to GLSL ES 3.00 (GLES driver); false when they can be
 /// compiled as desktop GLSL against a GL 4.5 core driver.
@@ -647,11 +707,11 @@ pub(crate) fn shader_translation_is_es() -> bool {
                 log(&format!(
                     "[GLBridge] unknown RENDERER_SHADER_TRANSLATION_TARGET={other:?}, ignoring"
                 ));
-                probe_shader_target_is_es()
+                current_shader_target_is_es()
             }
         };
     }
-    *SHADER_TRANSLATION_IS_ES.get_or_init(probe_shader_target_is_es)
+    current_shader_target_is_es()
 }
 
 fn version_supports_vertex_attrib_binding(is_es: bool, major: i32, minor: i32) -> bool {
@@ -662,23 +722,18 @@ fn version_supports_vertex_attrib_binding(is_es: bool, major: i32, minor: i32) -
     }
 }
 
+fn capabilities_support_vertex_attrib_binding(caps: &gles3::GlesCapabilities) -> bool {
+    if !caps.valid {
+        return false;
+    }
+    let is_es = caps.version_string.trim_start().starts_with("OpenGL ES");
+    version_supports_vertex_attrib_binding(is_es, caps.es_major as i32, caps.es_minor as i32)
+}
+
+/// Uses only the current context's cached version snapshot; a different context can expose a
+/// different desktop/GLES tier and must not inherit the first context's global result.
 pub(crate) fn driver_supports_vertex_attrib_binding() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        let is_es = probe_shader_target_is_es();
-        let mut major = 0;
-        let mut minor = 0;
-        let Some(get) =
-            driver_fn_cached::<unsafe extern "C" fn(u32, *mut i32)>("glGetIntegerv")
-        else {
-            return false;
-        };
-        unsafe {
-            get(GL_MAJOR_VERSION, &mut major);
-            get(GL_MINOR_VERSION, &mut minor);
-        }
-        version_supports_vertex_attrib_binding(is_es, major, minor)
-    })
+    capabilities_support_vertex_attrib_binding(gles3::caps())
 }
 
 fn map_draw_buffer_query_pname(pname: u32, is_es: bool) -> u32 {
@@ -722,27 +777,6 @@ unsafe fn remap_default_framebuffer_buffer(mode: u32, binding_pname: u32) -> u32
     map_default_framebuffer_buffer(mode, true, binding)
 }
 
-fn probe_shader_target_is_es() -> bool {
-    // Query the real driver, not the spoof: with `RENDERER_SPOOF_GL=1` GL_VERSION is
-    // always the desktop 4.5 string. A context must be current for `glGetString` to return
-    // anything useful, and shader compilation can only happen with one current.
-    unsafe {
-        type F = unsafe extern "C" fn(u32) -> *const u8;
-        if let Some(f) = driver_fn_cached::<F>("glGetString") {
-            let p = f(GL_VERSION);
-            if !p.is_null() {
-                let s = std::ffi::CStr::from_ptr(p as *const c_char).to_string_lossy();
-                return s.trim_start().starts_with("OpenGL ES");
-            }
-        }
-    }
-    // If the driver string can't be read, fall back to ES: the common Android path and the
-    // trace-replay desktop path both use an ES context even though they report the spoofed
-    // desktop version. A desktop-only build that somehow reaches here without a context
-    // would fail on the next shader compile anyway.
-    true
-}
-
 /// ES-vs-desktop driver detection used by the shader-translation router and its tests.
 pub(crate) fn probe_shader_target_is_es_for_test(version: &str) -> bool {
     version.trim_start().starts_with("OpenGL ES")
@@ -758,11 +792,11 @@ pub(crate) fn probe_shader_target_is_es_for_test(version: &str) -> bool {
 /// The table is a hash map rather than a linear scan: this runs on every forwarded GL call,
 /// and on low-end SoCs (the Cortex-A53 cores paired with PowerVR GE8300-class GPUs) the
 /// scan of a ~200-entry vec under the mutex cost more than the draw dispatch it guarded.
-/// Keyed by the name contents (not the literal's address): the same spelling can sit at two
-/// addresses in one binary (string constants are only merged in optimized builds), and a
-/// second entry for one name would defeat the point of the cache.
+/// Keyed by the current context and name contents (not the literal's address): the same
+/// spelling can sit at two addresses in one binary (string constants are only merged in
+/// optimized builds), and a second entry for one context/name pair would defeat the cache.
 /// (The map is wrapped in an Option because `HashMap::new` is not a const fn and this is a static.)
-type DriverCache = std::collections::HashMap<&'static [u8], usize>;
+type DriverCache = std::collections::HashMap<(usize, &'static [u8]), usize>;
 static DRIVER_CACHE: RwLock<Option<DriverCache>> = RwLock::new(None);
 
 /// Drops every memoized driver entry point. Called when the GL context changes.
@@ -776,7 +810,7 @@ fn clear_driver_cache() {
 /// Memoized [`driver_fn`]. Callers pass the same `'static` name every time.
 pub(crate) fn driver_fn_cached<T: Copy>(name: &'static str) -> Option<T> {
     trace_call(name);
-    let key = name.as_bytes();
+    let key = (current_gl_context_key(), name.as_bytes());
     {
         // A *shared* read lock: this runs on every forwarded GL call, and Minecraft's
         // chunk-build threads (Sodium, and the vanilla chunk uploader) issue GL calls
@@ -785,7 +819,7 @@ pub(crate) fn driver_fn_cached<T: Copy>(name: &'static str) -> Option<T> {
         // in parallel and only the first resolution of a name takes the write lock.
         let guard = DRIVER_CACHE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(cache) = guard.as_ref() {
-            if let Some(addr) = cache.get(key) {
+            if let Some(addr) = cache.get(&key) {
                 if *addr == 0 {
                     return None;
                 }
@@ -886,18 +920,32 @@ fn sys_egl_get_proc(name: &str) -> Option<*const c_void> {
 /// saying "GLES passthrough" was both inaccurate and unhelpful. The second is that naming the
 /// real device driver means a bug report or a log line identifies the GPU that actually
 /// renders, instead of pointing at the layer.
+static IDENTITIES: Mutex<Vec<(usize, &'static CStr)>> = Mutex::new(Vec::new());
+
 fn renderer_identity() -> (&'static CStr, &'static CStr) {
-    static IDENTITY: OnceLock<(&'static CStr, &'static CStr)> = OnceLock::new();
-    *IDENTITY.get_or_init(|| {
-        // Name the ES version the driver underneath actually reports. Hardcoding 3.2 hid
-        // the difference between a driver that can back a GL 4.5 claim and one that
-        // cannot, which is the first thing a bug report has to show.
-        let caps = gles3::caps();
-        let (major, minor) = if caps.valid { (caps.es_major, caps.es_minor) } else { (3, 2) };
-        let text = format!("OpenGL ES {major}.{minor} RustGL\0");
-        let leaked: &'static str = Box::leak(text.into_boxed_str());
-        (c"WhalterMC", CStr::from_bytes_with_nul(leaked.as_bytes()).unwrap())
-    })
+    let vendor = CStr::from_bytes_with_nul(b"WhalterMC\0").unwrap();
+    let caps = gles3::caps();
+    if !caps.valid {
+        // Do not freeze a guessed 3.2 identity if a loader asks before a context exists.
+        // The next current-context query will report the measured ES tier instead.
+        return (
+            vendor,
+            CStr::from_bytes_with_nul(b"OpenGL ES unknown RustGL\0").unwrap(),
+        );
+    }
+
+    let context = current_gl_context_key();
+    let mut identities = IDENTITIES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, renderer)) = identities.iter().find(|(seen, _)| *seen == context) {
+        return (vendor, *renderer);
+    }
+    // Keep one stable C string per context: callers may retain the pointer returned by
+    // glGetString(GL_RENDERER), and a distinct context can have a different ES tier.
+    let text = format!("OpenGL ES {}.{} RustGL\0", caps.es_major, caps.es_minor);
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    let renderer = CStr::from_bytes_with_nul(leaked.as_bytes()).unwrap();
+    identities.push((context, renderer));
+    (vendor, renderer)
 }
 
 static SPOOF_EXTENSIONS: &[u8] = b"\0"; // empty; use glGetStringi when needed
@@ -1050,30 +1098,28 @@ unsafe fn collect_driver_extensions(out: &mut Vec<Vec<u8>>) -> usize {
     out.len() - before
 }
 
-/// Holds the most recently built list so pointers handed to callers stay valid for as long
-/// as GL promises (until the next `glGetStringi`).
-static MERGED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-/// Set once the driver has reported at least one extension. Until then the query may have
-/// happened before a context existed, so the list is rebuilt instead of cached.
-static DRIVER_LISTED: AtomicBool = AtomicBool::new(false);
+/// Per-context merged extension lists. Each snapshot is leaked intentionally: pointers returned
+/// by glGetStringi remain valid even after a later context teardown removes the cache row or an
+/// opaque EGL handle is reused. Extension lists are small, and this matches GL's string-pointer
+/// lifetime more safely than freeing a snapshot during cache invalidation.
+static MERGED: Mutex<Vec<(usize, &'static [Vec<u8>])>> = Mutex::new(Vec::new());
+static EXTENSION_STRINGS: Mutex<Vec<(usize, &'static [u8])>> = Mutex::new(Vec::new());
 
 /// Every extension name this layer reports, NUL-terminated: the driver's own list first,
 /// then our aliases, without duplicates. `glGetStringi` and `GL_NUM_EXTENSIONS` must agree
 /// on this list — serving the two from different sources makes an iterator stop early.
-fn merged_extensions() -> Vec<Vec<u8>> {
+fn merged_extensions() -> &'static [Vec<u8>] {
+    let context = current_gl_context_key();
     {
         let cached = MERGED.lock().unwrap_or_else(|e| e.into_inner());
-        if DRIVER_LISTED.load(Ordering::Relaxed) && !cached.is_empty() {
-            return cached.clone();
+        if let Some((_, extensions)) = cached.iter().find(|(seen, _)| *seen == context) {
+            return *extensions;
         }
     }
 
     let mut out: Vec<Vec<u8>> = Vec::new();
     // SAFETY: only reachable from a GL entry point, so a context is current.
     let driver_count = unsafe { collect_driver_extensions(&mut out) };
-    if driver_count > 0 {
-        DRIVER_LISTED.store(true, Ordering::Relaxed);
-    }
     for name in compat_extensions() {
         // The table stores each name NUL-terminated; push_extension adds its own.
         let name = name.strip_suffix(&[0u8]).unwrap_or(name);
@@ -1095,8 +1141,16 @@ fn merged_extensions() -> Vec<Vec<u8>> {
         }
     }
 
-    *MERGED.lock().unwrap_or_else(|e| e.into_inner()) = out.clone();
-    out
+    let mut cached = MERGED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, extensions)) = cached.iter().find(|(seen, _)| *seen == context) {
+        // Another thread may have built the same context's immutable snapshot while this one
+        // queried the driver. Never replace its storage: glGetStringi may already have handed
+        // out pointers into it.
+        return *extensions;
+    }
+    let snapshot: &'static [Vec<u8>] = Box::leak(out.into_boxed_slice());
+    cached.push((context, snapshot));
+    snapshot
 }
 
 /// `GL_EXTENSIONS` as one space-separated string.
@@ -1105,18 +1159,34 @@ fn merged_extensions() -> Vec<Vec<u8>> {
 /// `glGetStringi`. So this reports the compatibility aliases only; `glGetStringi` plus
 /// `GL_NUM_EXTENSIONS` remain the authoritative, driver-inclusive list.
 fn merged_extension_string() -> &'static [u8] {
-    static STR: OnceLock<Vec<u8>> = OnceLock::new();
-    STR.get_or_init(|| {
-        let mut s = Vec::new();
-        for e in compat_extensions() {
-            if !s.is_empty() {
-                s.push(b' ');
-            }
-            s.extend_from_slice(e.strip_suffix(&[0u8]).unwrap_or(e));
+    let caps = gles3::caps();
+    if !caps.valid {
+        // A query before eglMakeCurrent must not permanently cache a guessed extension string.
+        return SPOOF_EXTENSIONS;
+    }
+    let context = current_gl_context_key();
+    {
+        let strings = EXTENSION_STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, value)) = strings.iter().find(|(seen, _)| *seen == context) {
+            return *value;
         }
-        s.push(0);
-        s
-    })
+    }
+
+    let mut s = Vec::new();
+    for e in gles3::supported_aliases(caps) {
+        if !s.is_empty() {
+            s.push(b' ');
+        }
+        s.extend_from_slice(e.strip_suffix(&[0u8]).unwrap_or(e));
+    }
+    s.push(0);
+    let value: &'static [u8] = Box::leak(s.into_boxed_slice());
+    let mut strings = EXTENSION_STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = strings.iter().find(|(seen, _)| *seen == context) {
+        return *existing;
+    }
+    strings.push((context, value));
+    value
 }
 
 #[no_mangle]
@@ -1125,14 +1195,22 @@ pub unsafe extern "C" fn glGetStringi(name: u32, index: u32) -> *const u8 {
     if name == GL_EXTENSIONS {
         // Indexed access into the same merged list GL_NUM_EXTENSIONS reports, so a caller
         // that iterates `count` entries never hits an early null.
-        // Never return an address into the temporary clone from merged_extensions():
-        // LWJGL reads it after this function returns, when that clone has been freed.
-        if !DRIVER_LISTED.load(Ordering::Relaxed) {
+        // Return an address into the intentionally leaked immutable snapshot, not a clone or
+        // storage that a concurrent cache reset can free while LWJGL retains the pointer.
+        let context = current_gl_context_key();
+        let cached = MERGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(seen, _)| *seen == context);
+        if !cached {
             let _ = merged_extensions();
         }
         let exts = MERGED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ext) = exts.get(index as usize) {
-            return ext.as_ptr();
+        if let Some((_, extensions)) = exts.iter().find(|(seen, _)| *seen == context) {
+            if let Some(ext) = extensions.get(index as usize) {
+                return ext.as_ptr();
+            }
         }
         errors().set(GL_INVALID_VALUE);
         return std::ptr::null();
@@ -1186,21 +1264,29 @@ const SHADER_TRANSLATION_ENTRIES: usize = 128;
 const SHADER_TRANSLATION_BYTES: usize = 2 * 1024 * 1024;
 const SHADER_TRANSLATION_MAX_SOURCE: usize = 512 * 1024;
 
-/// (fingerprint, source length, target) - `target` packs the ES flag in bit 7 and the
-/// texture-buffer support in bits 0-3.
-type ShaderTranslationKey = (u64, usize, u8);
+/// (fingerprint, source length, target) - `target` packs the ES flag, measured GLES
+/// major/minor, and texture-buffer support so a shader translated for ES 3.1 cannot be
+/// reused on ES 3.0 or ES 3.2.
+type ShaderTranslationKey = (u64, usize, u16);
 static SHADER_TRANSLATIONS: RwLock<Option<Vec<(ShaderTranslationKey, String)>>> = RwLock::new(None);
 
-fn shader_translation_target(is_es: bool, texture_buffers: u8) -> u8 {
-    (if is_es { 0x80 } else { 0x00 }) | (texture_buffers & 0x7f)
+fn shader_translation_target(
+    is_es: bool,
+    texture_buffers: u8,
+    es_version: (u32, u32),
+) -> u16 {
+    let api = if is_es { 1u16 << 15 } else { 0 };
+    let major = ((es_version.0.min(15) as u16) & 0x0f) << 8;
+    let minor = ((es_version.1.min(15) as u16) & 0x0f) << 4;
+    api | major | minor | (texture_buffers as u16 & 0x0f)
 }
 
-fn shader_translation_key(src: &str, target: u8) -> ShaderTranslationKey {
+fn shader_translation_key(src: &str, target: u16) -> ShaderTranslationKey {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = DefaultHasher::new();
     hasher.write(src.as_bytes());
-    hasher.write_u8(target);
+    hasher.write_u16(target);
     (hasher.finish(), src.len(), target)
 }
 
@@ -1261,14 +1347,16 @@ pub unsafe extern "C" fn glShaderSource(
         src.push_str(&String::from_utf8_lossy(bytes));
     }
     let is_es = shader_translation_is_es();
-    let support = gles3::texture_buffer_support(&gles3::caps());
-    let target = shader_translation_target(is_es, support as u8);
+    let caps = gles3::caps();
+    let support = gles3::texture_buffer_support(&caps);
+    let es_version = if caps.valid { (caps.es_major, caps.es_minor) } else { (3, 0) };
+    let target = shader_translation_target(is_es, support as u8, es_version);
     let key = shader_translation_key(&src, target);
     let translated = match cached_shader_translation(&key) {
         Some(translated) => translated,
         None => {
             let translated = if is_es {
-                shader_translate::translate_with_texture_buffers(&src, support)
+                shader_translate::translate_for_gles(&src, support, es_version)
             } else {
                 shader_translate::translate_desktop_450(&src)
             };
@@ -1328,6 +1416,7 @@ pub unsafe extern "C" fn glCompileShader(shader: u32) {
         return;
     };
     compile(shader);
+    clear_logged_failure(&COMPILE_FAILURES_LOGGED, shader);
     // Drivers that advertise GL_KHR_parallel_shader_compile compile in the background, and
     // reading GL_COMPILE_STATUS is the operation that waits for them to finish. Minecraft and
     // every shader pack compile their programs in a loop, so this one query is the difference
@@ -1442,18 +1531,45 @@ pub unsafe extern "C" fn glGetShaderiv(shader: u32, pname: u32, params: *mut i32
 /// The program the last `glUseProgram` bound, tracked so the draw paths do not have to ask the
 /// driver. `glDrawArrays` runs this check on every call, and `glGetIntegerv` per draw is a
 /// driver round trip the weakest devices cannot absorb.
-static CURRENT_PROGRAM: AtomicU32 = AtomicU32::new(0);
+static CURRENT_PROGRAMS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 
-/// The program the game has bound, or 0 when it is drawing fixed-function.
+fn set_current_program_shadow(program: u32) {
+    let context = current_gl_context_key();
+    let mut programs = CURRENT_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, current)) = programs.iter_mut().find(|(seen, _)| *seen == context) {
+        *current = program;
+    } else {
+        programs.push((context, program));
+    }
+    CACHED_CURRENT_PROGRAM.with(|cache| cache.set((context, program)));
+}
+
+/// The program the game has bound in this context, or 0 when it is drawing fixed-function.
+/// The thread-local fast path keeps fixed-function draws free of a mutex lookup; the map
+/// supplies the value when a context migrates between threads.
 #[inline]
 pub(crate) fn current_program() -> u32 {
-    CURRENT_PROGRAM.load(Ordering::Relaxed)
+    let context = current_gl_context_key();
+    if let Some(program) = CACHED_CURRENT_PROGRAM.with(|cache| {
+        let (cached_context, program) = cache.get();
+        (cached_context == context).then_some(program)
+    }) {
+        return program;
+    }
+    let program = CURRENT_PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(seen, _)| *seen == context)
+        .map_or(0, |(_, program)| *program);
+    CACHED_CURRENT_PROGRAM.with(|cache| cache.set((context, program)));
+    program
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn glUseProgram(program: u32) {
     trace_call("glUseProgram");
-    CURRENT_PROGRAM.store(program, Ordering::Relaxed);
+    set_current_program_shadow(program);
     match driver_fn_cached::<unsafe extern "C" fn(u32)>("glUseProgram") {
         Some(f) => f(program),
         None => errors().set(GL_INVALID_OPERATION),
@@ -1464,12 +1580,15 @@ pub unsafe extern "C" fn glUseProgram(program: u32) {
 pub unsafe extern "C" fn glDeleteProgram(program: u32) {
     trace_call("glDeleteProgram");
     // Deleting the bound program reverts to "no program", as the driver does.
-    if CURRENT_PROGRAM.load(Ordering::Relaxed) == program {
-        CURRENT_PROGRAM.store(0, Ordering::Relaxed);
+    if current_program() == program {
+        set_current_program_shadow(0);
     }
     fixed_draw::forget_legacy_locations(program);
     match driver_fn_cached::<unsafe extern "C" fn(u32)>("glDeleteProgram") {
-        Some(f) => f(program),
+        Some(f) => {
+            f(program);
+            clear_logged_failure(&LINK_FAILURES_LOGGED, program);
+        }
         None => errors().set(GL_INVALID_OPERATION),
     }
 }
@@ -1577,87 +1696,920 @@ pub unsafe extern "C" fn glCreateShader(shader_type: u32) -> u32 {
 
 // ---- translated entry points (desktop semantics -> GLES) -------------------------------
 
-/// Pixel-unpack state that the upload path depends on.
-///
-/// Tracked locally instead of queried: the previous implementation issued three
-/// `glGetIntegerv` driver round-trips *per texture upload*, which for a texture-atlas-heavy
-/// frame is thousands of needless calls. Every mutation of these enums arrives through
-/// `glPixelStorei`, which updates this state, so the shadow cannot drift from the driver.
-static UNPACK_ROW_LENGTH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static UNPACK_SKIP_ROWS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static UNPACK_SKIP_PIXELS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static UNPACK_ALIGNMENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
-
-const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
-
-use std::sync::atomic::Ordering as AtomicOrdering;
-
-fn set_unpack_row_length(v: i32) {
-    UNPACK_ROW_LENGTH.store(v, AtomicOrdering::Relaxed);
-}
-fn set_unpack_skip_rows(v: i32) {
-    UNPACK_SKIP_ROWS.store(v, AtomicOrdering::Relaxed);
-}
-fn set_unpack_skip_pixels(v: i32) {
-    UNPACK_SKIP_PIXELS.store(v, AtomicOrdering::Relaxed);
-}
-fn set_unpack_alignment(v: i32) {
-    UNPACK_ALIGNMENT.store(v, AtomicOrdering::Relaxed);
+/// Pixel-unpack state used by the BGR(A) compatibility upload path. GL pixel-store and
+/// pixel-buffer bindings belong to a context, not to the process; key the small shadow by
+/// EGLContext so context switches and worker threads cannot inherit another context's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelUnpackState {
+    row_length: i32,
+    image_height: i32,
+    skip_rows: i32,
+    skip_pixels: i32,
+    skip_images: i32,
+    alignment: i32,
+    pixel_unpack_buffer: u32,
 }
 
-/// True when pixel-unpack state is default (no row length / skip), so a tight copy is valid.
-fn unpack_is_tight() -> bool {
-    UNPACK_ROW_LENGTH.load(AtomicOrdering::Relaxed) == 0
-        && UNPACK_SKIP_ROWS.load(AtomicOrdering::Relaxed) == 0
-        && UNPACK_SKIP_PIXELS.load(AtomicOrdering::Relaxed) == 0
-}
-
-/// Records unpack state changes that matter to the BGRA/BGR conversion path.
-fn track_pixel_store(pname: u32, value: i32) {
-    match pname {
-        0x0CF2 => set_unpack_row_length(value),  // GL_UNPACK_ROW_LENGTH
-        0x0CF3 => set_unpack_skip_rows(value),   // GL_UNPACK_SKIP_ROWS
-        0x0CF4 => set_unpack_skip_pixels(value), // GL_UNPACK_SKIP_PIXELS
-        GL_UNPACK_ALIGNMENT => set_unpack_alignment(value),
-        _ => {}
-    }
-}
-
-/// For BGRA/BGR uploads returns a converted RGB(A) copy; None means use caller data as-is.
-pub(crate) unsafe fn convert_pixel_upload(w: i32, h: i32, f: u32, ty: u32, d: *const c_void) -> Option<(u32, u32, Vec<u8>)> {
-    if d.is_null() || w <= 0 || h <= 0 {
-        return None;
-    }
-    if !unpack_is_tight() {
-        if format_translate::is_bgra8(f, ty) || format_translate::is_bgr8(f, ty) {
-            log("[GLCompat] BGR(A) upload with non-default unpack state: passed through");
+impl Default for PixelUnpackState {
+    fn default() -> Self {
+        Self {
+            row_length: 0,
+            image_height: 0,
+            skip_rows: 0,
+            skip_pixels: 0,
+            skip_images: 0,
+            alignment: 4,
+            pixel_unpack_buffer: 0,
         }
-        return None;
     }
-    let n = (w as usize) * (h as usize);
-    if format_translate::is_bgra8(f, ty) {
-        let src = std::slice::from_raw_parts(d as *const u8, n * 4);
-        return Some((
-            format_translate::GL_RGBA,
-            format_translate::GL_UNSIGNED_BYTE,
-            format_translate::swizzle_bgra_to_rgba(src, n),
-        ));
-    }
-    if format_translate::is_bgr8(f, ty) {
-        let src = std::slice::from_raw_parts(d as *const u8, n * 3);
-        return Some((
-            format_translate::GL_RGB,
-            format_translate::GL_UNSIGNED_BYTE,
-            format_translate::swizzle_bgr_to_rgb(src, n),
-        ));
-    }
-    None
 }
 
-/// Renderbuffer storage has no format/type pair, so only the BGRA/BGR internal-format
-/// aliases need translating before the call reaches GLES.
-/// Forwards to the driver and keeps the unpack shadow the BGRA/BGR conversion path reads,
-/// so uploads no longer query the driver for these enums.
+const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
+const GL_UNPACK_SKIP_ROWS: u32 = 0x0CF3;
+const GL_UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
+const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+const GL_UNPACK_SKIP_IMAGES: u32 = 0x806D;
+const GL_UNPACK_IMAGE_HEIGHT: u32 = 0x806E;
+const GL_PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
+const GL_MAP_READ_BIT: u32 = 0x0001;
+const GL_OUT_OF_MEMORY: u32 = 0x0505;
+
+thread_local! {
+    /// EGL contexts are current per-thread. The unpack values themselves live in the map below
+    /// so a context can migrate to another thread without losing its shadow.
+    static CURRENT_GL_CONTEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Cached per-thread program binding; the context-keyed map is the migration fallback.
+    static CACHED_CURRENT_PROGRAM: std::cell::Cell<(usize, u32)> =
+        const { std::cell::Cell::new((usize::MAX, 0)) };
+}
+
+static PIXEL_UNPACK_STATES: Mutex<Vec<(usize, PixelUnpackState)>> = Mutex::new(Vec::new());
+/// EGL share-group identity for objects (textures, buffers, programs) whose names are shared
+/// between contexts. Context-local state continues to use the EGLContext handle itself.
+static CONTEXT_SHARE_GROUPS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static NEXT_CONTEXT_SHARE_GROUP: AtomicUsize = AtomicUsize::new(1);
+
+/// Serializes the EGL lifecycle wrappers with handle registration/removal so a quickly reused
+/// EGLContext handle cannot have its fresh state cleared by the previous context's destroy path.
+static EGL_CONTEXT_OP_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct ContextLifecycle {
+    current_refs: Vec<(usize, usize)>,
+    pending_destroy: Vec<usize>,
+}
+
+/// EGL allows eglDestroyContext to succeed while the context is still current; the actual
+/// destruction and loss of its GL state are deferred until it is no longer current on any
+/// thread. Track wrapped eglMakeCurrent transitions and defer shadow cleanup accordingly.
+static CONTEXT_LIFECYCLE: Mutex<ContextLifecycle> = Mutex::new(ContextLifecycle {
+    current_refs: Vec::new(),
+    pending_destroy: Vec::new(),
+});
+
+fn current_gl_context_key() -> usize {
+    CURRENT_GL_CONTEXT.with(|current| current.get())
+}
+
+fn share_group_for_context(context: usize) -> usize {
+    if context == 0 {
+        return 0;
+    }
+    CONTEXT_SHARE_GROUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(seen, _)| *seen == context)
+        .map_or(context, |(_, group)| *group)
+}
+
+/// Current EGL share group, used only for metadata attached to shareable GL object names.
+pub(crate) fn current_gl_share_group_key() -> usize {
+    share_group_for_context(current_gl_context_key())
+}
+
+fn ensure_current_context_tracked(context: usize) {
+    if context == 0 {
+        return;
+    }
+    let mut lifecycle = CONTEXT_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if !lifecycle.current_refs.iter().any(|(seen, _)| *seen == context) {
+        lifecycle.current_refs.push((context, 1));
+    }
+}
+
+/// Updates process-wide current-context references after a successful EGL transition. When the
+/// last current reference to a destroyed context disappears, remove its shadows only then.
+fn note_context_current_transition(previous: usize, next: usize) {
+    if previous == next {
+        return;
+    }
+    let cleanup = {
+        let mut lifecycle = CONTEXT_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cleanup = None;
+        if previous != 0 {
+            if let Some(index) = lifecycle.current_refs.iter().position(|(seen, _)| *seen == previous) {
+                if lifecycle.current_refs[index].1 > 1 {
+                    lifecycle.current_refs[index].1 -= 1;
+                } else {
+                    lifecycle.current_refs.remove(index);
+                    if let Some(pending) = lifecycle.pending_destroy.iter().position(|seen| *seen == previous) {
+                        lifecycle.pending_destroy.remove(pending);
+                        cleanup = Some(previous);
+                    }
+                }
+            }
+        }
+        if next != 0 {
+            if let Some((_, count)) = lifecycle.current_refs.iter_mut().find(|(seen, _)| *seen == next) {
+                *count += 1;
+            } else {
+                lifecycle.current_refs.push((next, 1));
+            }
+        }
+        cleanup
+    };
+    if let Some(context) = cleanup {
+        reset_context_shadows(context);
+    }
+}
+
+/// Records successful EGL destruction, deferring keyed-state cleanup while any thread still
+/// has the context current (EGL defers the underlying object destruction in that case too).
+fn note_context_destroyed(context: usize) {
+    if context == 0 {
+        return;
+    }
+    let cleanup_now = {
+        let mut lifecycle = CONTEXT_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        let is_current = lifecycle
+            .current_refs
+            .iter()
+            .any(|(seen, count)| *seen == context && *count != 0);
+        if is_current {
+            if !lifecycle.pending_destroy.contains(&context) {
+                lifecycle.pending_destroy.push(context);
+            }
+            false
+        } else {
+            lifecycle.pending_destroy.retain(|seen| *seen != context);
+            true
+        }
+    };
+    if cleanup_now {
+        reset_context_shadows(context);
+    }
+}
+
+fn remove_context_from_share_group(context: usize) -> (usize, bool) {
+    let mut groups = CONTEXT_SHARE_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let group = groups
+        .iter()
+        .find(|(seen, _)| *seen == context)
+        .map_or(context, |(_, group)| *group);
+    groups.retain(|(seen, _)| *seen != context);
+    let last = !groups.iter().any(|(_, seen_group)| *seen_group == group);
+    (group, last)
+}
+
+fn register_context_share_group(context: usize, share: usize) {
+    let group = if share == 0 {
+        NEXT_CONTEXT_SHARE_GROUP.fetch_add(1, Ordering::Relaxed)
+    } else {
+        share_group_for_context(share)
+    };
+    let mut groups = CONTEXT_SHARE_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    groups.retain(|(seen, _)| *seen != context);
+    groups.push((context, group));
+}
+
+fn clear_share_group_shadows(group: usize) {
+    if group == 0 {
+        return;
+    }
+    with_immutable(|buffers| buffers.retain(|(seen_group, _, _)| *seen_group != group));
+    vertex_state::reset_share_group(group);
+    named_objects::reset_share_group(group);
+    fixed_draw::reset_share_group(group);
+    gl::v1_1::reset_share_group(group);
+    gl::v3_3::reset_share_group(group);
+    SHADER_SOURCE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen_group, _, _)| *seen_group != group);
+    COMPILE_FAILURES_LOGGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen_group, _)| *seen_group != group);
+    LINK_FAILURES_LOGGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen_group, _)| *seen_group != group);
+}
+
+fn set_current_gl_context(context: *mut c_void) {
+    let key = context as usize;
+    CURRENT_GL_CONTEXT.with(|current| current.set(key));
+    CACHED_CURRENT_PROGRAM.with(|cache| cache.set((usize::MAX, 0)));
+    if key != 0 {
+        let mut states = PIXEL_UNPACK_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if !states.iter().any(|(seen, _)| *seen == key) {
+            states.push((key, PixelUnpackState::default()));
+        }
+    }
+}
+
+/// A newly created EGLContext may reuse the opaque handle of a destroyed context. Clear the
+/// keyed shadows at creation time (not on every make-current switch) so new contexts start at
+/// GL defaults while context migration preserves its state.
+fn reset_context_shadows(context: usize) {
+    if context == 0 {
+        return;
+    }
+    if current_gl_context_key() == context {
+        CACHED_CURRENT_PROGRAM.with(|cache| cache.set((usize::MAX, 0)));
+    }
+    // These compatibility states are owned by this EGL context, not the process. DSA/object
+    // metadata below is keyed by the share group and is retained while another sharing context
+    // remains alive.
+    fixed_func::reset_context(context);
+    immediate::reset_context(context);
+    fixed_draw::reset_context(context);
+    gl::v1_1::reset_context(context);
+    gl::v3_3::reset_context(context);
+    vertex_state::reset_context(context);
+    gl::v4_5::reset_context(context);
+    gles3::invalidate_context(context);
+    IDENTITIES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    MERGED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    EXTENSION_STRINGS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(seen, _)| *seen != context);
+    {
+        let states = ERROR_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = states
+            .iter()
+            .find(|(seen, _)| *seen == context)
+            .map(|(_, state)| *state)
+        {
+            let _ = state.take();
+        }
+    }
+    ARRAY_BUFFER_BINDINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen, _)| *seen != context);
+    CURRENT_PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen, _)| *seen != context);
+    PIXEL_UNPACK_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(seen, _)| *seen != context);
+    let (group, last_context) = remove_context_from_share_group(context);
+    if last_context {
+        clear_share_group_shadows(group);
+    }
+}
+
+fn note_context_created(context: *mut c_void, share: *mut c_void) {
+    if !context.is_null() {
+        let key = context as usize;
+        reset_context_shadows(key);
+        register_context_share_group(key, share as usize);
+    }
+}
+
+fn pixel_unpack_state() -> PixelUnpackState {
+    let key = current_gl_context_key();
+    PIXEL_UNPACK_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(context, _)| *context == key)
+        .map_or_else(PixelUnpackState::default, |(_, state)| *state)
+}
+
+fn update_pixel_unpack_state(update: impl FnOnce(&mut PixelUnpackState)) {
+    let key = current_gl_context_key();
+    let mut states = PIXEL_UNPACK_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, state)) = states.iter_mut().find(|(context, _)| *context == key) {
+        update(state);
+    } else {
+        let mut state = PixelUnpackState::default();
+        update(&mut state);
+        states.push((key, state));
+    }
+}
+
+fn apply_pixel_store(state: &mut PixelUnpackState, pname: u32, value: i32) {
+    match pname {
+        GL_UNPACK_ROW_LENGTH if value >= 0 => state.row_length = value,
+        GL_UNPACK_IMAGE_HEIGHT if value >= 0 => state.image_height = value,
+        GL_UNPACK_SKIP_ROWS if value >= 0 => state.skip_rows = value,
+        GL_UNPACK_SKIP_PIXELS if value >= 0 => state.skip_pixels = value,
+        GL_UNPACK_SKIP_IMAGES if value >= 0 => state.skip_images = value,
+        GL_UNPACK_ALIGNMENT if matches!(value, 1 | 2 | 4 | 8) => state.alignment = value,
+        _ => {} // Invalid values are rejected by the driver and must not poison our shadow.
+    }
+}
+
+/// Records only valid pixel-store changes, matching the state the driver will retain.
+fn track_pixel_store(pname: u32, value: i32) {
+    update_pixel_unpack_state(|state| apply_pixel_store(state, pname, value));
+}
+
+fn set_pixel_unpack_buffer_binding(buffer: u32) {
+    update_pixel_unpack_state(|state| state.pixel_unpack_buffer = buffer);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PixelUploadLayout {
+    row_stride: usize,
+    image_stride: usize,
+    first_pixel: usize,
+    source_span: usize,
+    output_size: usize,
+}
+
+fn pixel_upload_layout(
+    width: i32,
+    height: i32,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
+    state: PixelUnpackState,
+) -> Option<PixelUploadLayout> {
+    pixel_upload_layout_dims(
+        width,
+        height,
+        1,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        false,
+    )
+}
+
+fn pixel_upload_layout_3d(
+    width: i32,
+    height: i32,
+    depth: i32,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
+    state: PixelUnpackState,
+) -> Option<PixelUploadLayout> {
+    pixel_upload_layout_dims(
+        width,
+        height,
+        depth,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        true,
+    )
+}
+
+fn pbo_map_range(pixels: *const c_void, source_span: usize) -> Option<(isize, isize)> {
+    Some((
+        isize::try_from(pixels as usize).ok()?,
+        isize::try_from(source_span).ok()?,
+    ))
+}
+
+/// Computes the byte ranges used by GL's unpack rules. Image height and image skips apply to
+/// 3D calls only; 2D uploads deliberately ignore those two pixel-store values.
+fn pixel_upload_layout_dims(
+    width: i32,
+    height: i32,
+    depth: i32,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
+    state: PixelUnpackState,
+    uses_images: bool,
+) -> Option<PixelUploadLayout> {
+    if width <= 0
+        || height <= 0
+        || depth <= 0
+        || source_bytes_per_pixel == 0
+        || output_bytes_per_pixel == 0
+    {
+        return None;
+    }
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    let depth = usize::try_from(depth).ok()?;
+    let row_pixels = if state.row_length == 0 {
+        width
+    } else {
+        usize::try_from(state.row_length).ok()?
+    };
+    let image_rows = if uses_images && state.image_height != 0 {
+        usize::try_from(state.image_height).ok()?
+    } else {
+        height
+    };
+    let skip_rows = usize::try_from(state.skip_rows).ok()?;
+    let skip_pixels = usize::try_from(state.skip_pixels).ok()?;
+    let skip_images = if uses_images {
+        usize::try_from(state.skip_images).ok()?
+    } else {
+        0
+    };
+    let alignment = usize::try_from(state.alignment).ok()?;
+    if !matches!(alignment, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let row_bytes = row_pixels.checked_mul(source_bytes_per_pixel)?;
+    let row_stride = row_bytes.checked_add(alignment - 1)? & !(alignment - 1);
+    let image_stride = row_stride.checked_mul(image_rows)?;
+    let first_pixel = skip_images
+        .checked_mul(image_stride)?
+        .checked_add(skip_rows.checked_mul(row_stride)?)?
+        .checked_add(skip_pixels.checked_mul(source_bytes_per_pixel)?)?;
+    let source_upload_row_bytes = width.checked_mul(source_bytes_per_pixel)?;
+    let image_span = (height - 1)
+        .checked_mul(row_stride)?
+        .checked_add(source_upload_row_bytes)?;
+    let source_span = first_pixel
+        .checked_add((depth - 1).checked_mul(image_stride)?)?
+        .checked_add(image_span)?;
+    // The source still follows the caller's complete unpack layout above, but converted
+    // bytes are always repacked tightly. Passing the caller's row length/skips through with
+    // a converted pointer makes GLES apply those offsets a second time (and can read past
+    // the compact buffer). dispatch_pixel_upload temporarily installs tight unpack state.
+    let output_row_bytes = width.checked_mul(output_bytes_per_pixel)?;
+    let output_size = depth.checked_mul(height)?.checked_mul(output_row_bytes)?;
+    Some(PixelUploadLayout {
+        row_stride,
+        image_stride,
+        first_pixel,
+        source_span,
+        output_size,
+    })
+}
+
+/// Swizzles 2D BGR(A) pixels into tight rows after applying the source unpack layout.
+fn swizzle_pixel_upload_bytes(
+    source: &[u8],
+    width: i32,
+    height: i32,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
+    state: PixelUnpackState,
+) -> Option<Vec<u8>> {
+    swizzle_pixel_upload_bytes_dims(
+        source,
+        width,
+        height,
+        1,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        false,
+    )
+}
+
+/// Swizzles 3D BGR(A) pixels into tight rows/slices after applying the source unpack layout.
+fn swizzle_pixel_upload_bytes_3d(
+    source: &[u8],
+    width: i32,
+    height: i32,
+    depth: i32,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
+    state: PixelUnpackState,
+) -> Option<Vec<u8>> {
+    swizzle_pixel_upload_bytes_dims(
+        source,
+        width,
+        height,
+        depth,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        true,
+    )
+}
+
+fn swizzle_pixel_upload(
+    source: &[u8],
+    width: i32,
+    height: i32,
+    depth: i32,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
+    state: PixelUnpackState,
+    uses_images: bool,
+) -> Option<Vec<u8>> {
+    if uses_images {
+        swizzle_pixel_upload_bytes_3d(
+            source,
+            width,
+            height,
+            depth,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+        )
+    } else {
+        swizzle_pixel_upload_bytes(
+            source,
+            width,
+            height,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+        )
+    }
+}
+
+fn swizzle_pixel_upload_bytes_dims(
+    source: &[u8],
+    width: i32,
+    height: i32,
+    depth: i32,
+    source_bytes_per_pixel: usize,
+    output_bytes_per_pixel: usize,
+    state: PixelUnpackState,
+    uses_images: bool,
+) -> Option<Vec<u8>> {
+    let layout = pixel_upload_layout_dims(
+        width,
+        height,
+        depth,
+        source_bytes_per_pixel,
+        output_bytes_per_pixel,
+        state,
+        uses_images,
+    )?;
+    if source.len() < layout.source_span {
+        return None;
+    }
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    let depth = usize::try_from(depth).ok()?;
+    let output_row_bytes = width.checked_mul(output_bytes_per_pixel)?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(layout.output_size).ok()?;
+    output.resize(layout.output_size, 0);
+
+    for image in 0..depth {
+        let image_offset = image.checked_mul(layout.image_stride)?;
+        for row in 0..height {
+            let source_row = layout
+                .first_pixel
+                .checked_add(image_offset)?
+                .checked_add(row.checked_mul(layout.row_stride)?)?;
+            let output_row = image
+                .checked_mul(height)?
+                .checked_add(row)?
+                .checked_mul(output_row_bytes)?;
+            for column in 0..width {
+                let from = source_row.checked_add(column.checked_mul(source_bytes_per_pixel)?)?;
+                let to = output_row.checked_add(column.checked_mul(output_bytes_per_pixel)?)?;
+                let red = source[from + 2];
+                let green = source[from + 1];
+                let blue = source[from];
+                match output_bytes_per_pixel {
+                    1 => output[to] = red,
+                    2 => {
+                        output[to] = red;
+                        output[to + 1] = green;
+                    }
+                    3 => {
+                        output[to] = red;
+                        output[to + 1] = green;
+                        output[to + 2] = blue;
+                    }
+                    4 => {
+                        output[to] = red;
+                        output[to + 1] = green;
+                        output[to + 2] = blue;
+                        output[to + 3] = if source_bytes_per_pixel == 4 {
+                            source[from + 3]
+                        } else {
+                            u8::MAX
+                        };
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some(output)
+}
+
+/// A translated pixel upload. When `data` is present the source layout has been applied and
+/// the converted bytes are tightly packed; PBO-backed conversions unbind only for the upload.
+pub(crate) struct PixelUpload {
+    pub(crate) format: u32,
+    pub(crate) ty: u32,
+    data: Option<Vec<u8>>,
+    source_pbo: u32,
+    uses_images: bool,
+    original_unpack: PixelUnpackState,
+}
+
+/// Prepares a 2D BGR(A) upload.
+fn pixel_upload_format_for_internal(internal_format: u32, fallback: u32) -> u32 {
+    let format = format_translate::es_canonical_pair(internal_format)
+        .map(|(format, _)| format)
+        .unwrap_or_else(|| match internal_format {
+            format_translate::GL_RED
+            | format_translate::GL_RG
+            | format_translate::GL_RGB
+            | format_translate::GL_RGBA => internal_format,
+            _ => fallback,
+        });
+    if matches!(
+        format,
+        format_translate::GL_RED
+            | format_translate::GL_RG
+            | format_translate::GL_RGB
+            | format_translate::GL_RGBA
+    ) {
+        format
+    } else {
+        fallback
+    }
+}
+
+/// Finds a bound texture level's base format for converted BGR(A) subimage data.
+/// The source format can differ from the storage format, but GLES requires the converted
+/// external format to match the texture's channel family.
+pub(crate) unsafe fn bound_texture_pixel_upload_format(
+    target: u32,
+    level: i32,
+    input_format: u32,
+) -> u32 {
+    let fallback = format_translate::map_external_format(input_format);
+    if !matches!(input_format, format_translate::GL_BGR | format_translate::GL_BGRA) {
+        return fallback;
+    }
+    let Some(get) = driver_fn_cached::<unsafe extern "C" fn(u32, i32, u32, *mut i32)>(
+        "glGetTexLevelParameteriv",
+    ) else {
+        return fallback;
+    };
+    // DSA binds cube-map objects by GL_TEXTURE_CUBE_MAP, while level queries address one
+    // face explicitly. All faces share the same internal format, so querying +X is enough.
+    let query_target = if target == 0x8513 /* GL_TEXTURE_CUBE_MAP */ {
+        0x8515 /* GL_TEXTURE_CUBE_MAP_POSITIVE_X */
+    } else {
+        target
+    };
+    let mut internal = 0i32;
+    get(query_target, level, 0x1003 /* GL_TEXTURE_INTERNAL_FORMAT */, &mut internal);
+    if internal > 0 {
+        pixel_upload_format_for_internal(internal as u32, fallback)
+    } else {
+        fallback
+    }
+}
+
+pub(crate) unsafe fn prepare_pixel_upload(
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    output_format: u32,
+    pixels: *const c_void,
+) -> Option<PixelUpload> {
+    prepare_pixel_upload_dims(width, height, 1, false, format, ty, output_format, pixels)
+}
+
+/// Prepares a 3D BGR(A) upload, including `GL_UNPACK_IMAGE_HEIGHT` and `SKIP_IMAGES`.
+pub(crate) unsafe fn prepare_pixel_upload_3d(
+    width: i32,
+    height: i32,
+    depth: i32,
+    format: u32,
+    ty: u32,
+    output_format: u32,
+    pixels: *const c_void,
+) -> Option<PixelUpload> {
+    prepare_pixel_upload_dims(width, height, depth, true, format, ty, output_format, pixels)
+}
+
+/// PBO pointers are byte offsets, never host pointers: map only the checked source span for
+/// conversion and never dereference the caller's offset directly.
+unsafe fn prepare_pixel_upload_dims(
+    width: i32,
+    height: i32,
+    depth: i32,
+    uses_images: bool,
+    format: u32,
+    ty: u32,
+    output_format: u32,
+    pixels: *const c_void,
+) -> Option<PixelUpload> {
+    let state = pixel_unpack_state();
+    let mut upload = PixelUpload {
+        format: format_translate::map_external_format(format),
+        ty,
+        data: None,
+        source_pbo: 0,
+        uses_images,
+        original_unpack: state,
+    };
+    let has_data = state.pixel_unpack_buffer != 0 || !pixels.is_null();
+    let bytes_per_pixel = if format_translate::is_bgra8(format, ty) {
+        Some(4)
+    } else if format_translate::is_bgr8(format, ty) {
+        Some(3)
+    } else {
+        None
+    };
+
+    let Some(source_bytes_per_pixel) = bytes_per_pixel else {
+        if matches!(format, format_translate::GL_BGR | format_translate::GL_BGRA)
+            && has_data
+            && width > 0
+            && height > 0
+            && depth > 0
+        {
+            static UNSUPPORTED_PIXEL_TYPE: AtomicBool = AtomicBool::new(false);
+            log_once(
+                &UNSUPPORTED_PIXEL_TYPE,
+                "[GLCompat] BGR(A) upload uses an unsupported pixel type; refusing to pass misordered bytes to GLES",
+            );
+            errors().set(GL_INVALID_ENUM);
+            return None;
+        }
+        return Some(upload);
+    };
+
+    if !has_data || width <= 0 || height <= 0 || depth <= 0 {
+        return Some(upload);
+    }
+    let output_bytes_per_pixel = match output_format {
+        format_translate::GL_RED => 1,
+        format_translate::GL_RG => 2,
+        format_translate::GL_RGB => 3,
+        format_translate::GL_RGBA => 4,
+        _ => {
+            errors().set(GL_INVALID_ENUM);
+            return None;
+        }
+    };
+    let layout = if uses_images {
+        pixel_upload_layout_3d(
+            width,
+            height,
+            depth,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+        )
+    } else {
+        pixel_upload_layout(
+            width,
+            height,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+        )
+    };
+    let Some(layout) = layout else {
+        errors().set(GL_INVALID_VALUE);
+        return None;
+    };
+
+    let converted = if state.pixel_unpack_buffer != 0 {
+        let Some((offset, length)) = pbo_map_range(pixels, layout.source_span) else {
+            errors().set(GL_INVALID_VALUE);
+            return None;
+        };
+        let Some(map) = driver_fn_cached::<
+            unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void,
+        >("glMapBufferRange") else {
+            errors().set(GL_INVALID_OPERATION);
+            return None;
+        };
+        let Some(unmap) = driver_fn_cached::<unsafe extern "C" fn(u32) -> u8>("glUnmapBuffer") else {
+            errors().set(GL_INVALID_OPERATION);
+            return None;
+        };
+        let mapped = map(GL_PIXEL_UNPACK_BUFFER, offset, length, GL_MAP_READ_BIT);
+        if mapped.is_null() {
+            errors().set(GL_INVALID_OPERATION);
+            return None;
+        }
+        let converted = swizzle_pixel_upload(
+            std::slice::from_raw_parts(mapped as *const u8, layout.source_span),
+            width,
+            height,
+            depth,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+            uses_images,
+        );
+        let intact = unmap(GL_PIXEL_UNPACK_BUFFER) != 0;
+        if !intact {
+            errors().set(GL_INVALID_OPERATION);
+            return None;
+        }
+        converted
+    } else {
+        if pixels.is_null() {
+            return Some(upload);
+        }
+        swizzle_pixel_upload(
+            std::slice::from_raw_parts(pixels as *const u8, layout.source_span),
+            width,
+            height,
+            depth,
+            source_bytes_per_pixel,
+            output_bytes_per_pixel,
+            state,
+            uses_images,
+        )
+    };
+
+    let Some(data) = converted else {
+        errors().set(GL_OUT_OF_MEMORY);
+        return None;
+    };
+    upload.format = output_format;
+    upload.ty = format_translate::GL_UNSIGNED_BYTE;
+    upload.source_pbo = state.pixel_unpack_buffer;
+    upload.data = Some(data);
+    Some(upload)
+}
+
+/// Calls one of the GLES upload entry points with tightly packed translated bytes, temporarily
+/// normalizing unpack state and restoring it (and any PBO binding) before returning.
+pub(crate) unsafe fn dispatch_pixel_upload(
+    upload: &PixelUpload,
+    original_pixels: *const c_void,
+    call: impl FnOnce(u32, u32, *const c_void),
+) -> bool {
+    let Some(data) = upload.data.as_ref() else {
+        call(upload.format, upload.ty, original_pixels);
+        return true;
+    };
+    let bind = if upload.source_pbo != 0 {
+        match driver_fn_cached::<unsafe extern "C" fn(u32, u32)>("glBindBuffer") {
+            Some(bind) => Some(bind),
+            None => {
+                errors().set(GL_INVALID_OPERATION);
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+    let Some(store) =
+        driver_fn_cached::<unsafe extern "C" fn(u32, i32)>("glPixelStorei")
+    else {
+        errors().set(GL_INVALID_OPERATION);
+        return false;
+    };
+
+    if let Some(bind) = bind {
+        bind(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    store(GL_UNPACK_ROW_LENGTH, 0);
+    store(GL_UNPACK_SKIP_ROWS, 0);
+    store(GL_UNPACK_SKIP_PIXELS, 0);
+    store(GL_UNPACK_ALIGNMENT, 1);
+    if upload.uses_images {
+        store(GL_UNPACK_IMAGE_HEIGHT, 0);
+        store(GL_UNPACK_SKIP_IMAGES, 0);
+    }
+    if std::env::var_os("RENDERER_TRACE_PIXEL_UPLOAD").is_some() {
+        let mut unpack = [-1i32; 4];
+        if let Some(get) = driver_fn_cached::<unsafe extern "C" fn(u32, *mut i32)>("glGetIntegerv") {
+            get(GL_UNPACK_ROW_LENGTH, &mut unpack[0]);
+            get(GL_UNPACK_SKIP_ROWS, &mut unpack[1]);
+            get(GL_UNPACK_SKIP_PIXELS, &mut unpack[2]);
+            get(GL_UNPACK_ALIGNMENT, &mut unpack[3]);
+        }
+        log(&format!(
+            "[BGR_UPLOAD_DEBUG] format={:#06x} type={:#06x} source_pbo={} data={:?} driver_unpack={unpack:?} original_unpack={:?}",
+            upload.format, upload.ty, upload.source_pbo, data, upload.original_unpack
+        ));
+    }
+    call(
+        upload.format,
+        upload.ty,
+        data.as_ptr() as *const c_void,
+    );
+    store(GL_UNPACK_ROW_LENGTH, upload.original_unpack.row_length);
+    store(GL_UNPACK_SKIP_ROWS, upload.original_unpack.skip_rows);
+    store(GL_UNPACK_SKIP_PIXELS, upload.original_unpack.skip_pixels);
+    store(GL_UNPACK_ALIGNMENT, upload.original_unpack.alignment);
+    if upload.uses_images {
+        store(GL_UNPACK_IMAGE_HEIGHT, upload.original_unpack.image_height);
+        store(GL_UNPACK_SKIP_IMAGES, upload.original_unpack.skip_images);
+    }
+    if let Some(bind) = bind {
+        bind(GL_PIXEL_UNPACK_BUFFER, upload.source_pbo);
+    }
+    true
+}
+
+/// Forwards pixel-store state changes and updates the per-context shadow the upload path reads.
 #[no_mangle]
 pub unsafe extern "C" fn glPixelStorei(n: u32, v: i32) {
     track_pixel_store(n, v);
@@ -1670,15 +2622,19 @@ pub unsafe extern "C" fn glPixelStorei(n: u32, v: i32) {
 /// Keeps the `GL_ARRAY_BUFFER` shadow in step with the driver.
 #[no_mangle]
 pub unsafe extern "C" fn glBindBuffer(t: u32, b: u32) {
-    if t == 0x8892 /* GL_ARRAY_BUFFER */ {
-        set_array_buffer_binding(b);
-    } else if t == 0x8893 /* GL_ELEMENT_ARRAY_BUFFER */ {
-        // GLES buffer names are per-target, so a buffer created via glCreateBuffers only has
-        // storage on the target it was first filled on. Materialise it on this target too.
-        vertex_state::note_buffer_target(b, t);
-    }
     match driver_fn_cached::<unsafe extern "C" fn(u32, u32)>("glBindBuffer") {
-        Some(f) => f(t, b),
+        Some(f) => {
+            f(t, b);
+            if t == 0x8892 /* GL_ARRAY_BUFFER */ {
+                set_array_buffer_binding(b);
+            } else if t == 0x8893 /* GL_ELEMENT_ARRAY_BUFFER */ {
+                // GLES buffer names are per-target, so a buffer created via glCreateBuffers only has
+                // storage on the target it was first filled on. Materialise it on this target too.
+                vertex_state::note_buffer_target(b, t);
+            } else if t == GL_PIXEL_UNPACK_BUFFER {
+                set_pixel_unpack_buffer_binding(b);
+            }
+        }
         None => errors().set(GL_INVALID_OPERATION),
     }
 }
@@ -1887,25 +2843,47 @@ pub unsafe extern "C" fn glTexImage2D(
     }
     // The whole format triple has to be mapped, not just the internal format: ES requires a
     // sized depth internal format to be paired with a matching type.
-    // With NULL data (render-target allocation) the pair is replaced by the one ES 3.0
-    // accepts and unrenderable internal formats (RGB16F, RGBA16, ...) are swapped for the
-    // nearest renderable one. Real pixel data keeps its layout. See `conform_upload`.
-    let (ifmt2, f2, ty2) =
-        format_translate::conform_upload(ifmt, f, ty, !d.is_null(), render_caps());
+    // With no data (render-target allocation) the pair is replaced by the one ES 3.0 accepts
+    // and unrenderable internal formats are downgraded. A null pointer is still data when a
+    // pixel-unpack buffer is bound: in that case it means byte offset zero.
+    let unpack_buffer = pixel_unpack_state().pixel_unpack_buffer;
+    let (ifmt2, f2, ty2) = format_translate::conform_upload(
+        ifmt,
+        f,
+        ty,
+        !d.is_null() || unpack_buffer != 0,
+        render_caps(),
+    );
     if ifmt2 != ifmt || f2 != f || ty2 != ty {
         trace_translation(&format!("texImage2D format {ifmt:#06x}/{f:#06x}/{ty:#06x} -> {ifmt2:#06x}/{f2:#06x}/{ty2:#06x}"));
         note_format_change("glTexImage2D", (ifmt as u32, f, ty), (ifmt2 as u32, f2, ty2));
     }
-    let f = f2;
-    let ty = ty2;
-    let conv = convert_pixel_upload(w, h, f, ty, d);
-    let (f2, ty2, ptr) = match &conv {
-        Some((nf, nty, v)) => (*nf, *nty, v.as_ptr() as *const c_void),
-        None => (format_translate::map_external_format(f), ty, d),
+    let output_format = pixel_upload_format_for_internal(
+        ifmt2 as u32,
+        format_translate::map_external_format(f2),
+    );
+    let upload = match prepare_pixel_upload(w, h, f2, ty2, output_format, d) {
+        Some(upload) => upload,
+        None => return,
     };
+    if upload.format != f2 || upload.ty != ty2 {
+        trace_translation(&format!(
+            "texImage2D pixel format {f2:#06x}/{ty2:#06x} -> {:#06x}/{:#06x}",
+            upload.format, upload.ty
+        ));
+        note_format_change(
+            "glTexImage2D pixel upload",
+            (ifmt2 as u32, f2, ty2),
+            (ifmt2 as u32, upload.format, upload.ty),
+        );
+    }
     type F = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
     match driver_fn_cached::<F>("glTexImage2D") {
-        Some(g) => g(t, l, ifmt2, w, h, b, f2, ty2, ptr),
+        Some(g) => {
+            dispatch_pixel_upload(&upload, d, |format, ty, pixels| unsafe {
+                g(t, l, ifmt2, w, h, b, format, ty, pixels)
+            });
+        }
         None => errors().set(GL_INVALID_OPERATION),
     }
 }
@@ -1914,14 +2892,135 @@ pub unsafe extern "C" fn glTexImage2D(
 pub unsafe extern "C" fn glTexSubImage2D(
     t: u32, l: i32, x: i32, y: i32, w: i32, h: i32, f: u32, ty: u32, d: *const c_void,
 ) {
-    let conv = convert_pixel_upload(w, h, f, ty, d);
-    let (f2, ty2, ptr) = match &conv {
-        Some((nf, nty, v)) => (*nf, *nty, v.as_ptr() as *const c_void),
-        None => (format_translate::map_external_format(f), ty, d),
+    let output_format = bound_texture_pixel_upload_format(t, l, f);
+    let upload = match prepare_pixel_upload(w, h, f, ty, output_format, d) {
+        Some(upload) => upload,
+        None => return,
     };
     type F = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
     match driver_fn_cached::<F>("glTexSubImage2D") {
-        Some(g) => g(t, l, x, y, w, h, f2, ty2, ptr),
+        Some(g) => {
+            dispatch_pixel_upload(&upload, d, |format, ty, pixels| unsafe {
+                g(t, l, x, y, w, h, format, ty, pixels)
+            });
+        }
+        None => errors().set(GL_INVALID_OPERATION),
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn glTexImage3D(
+    t: u32,
+    level: i32,
+    internal_format: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    pixels: *const c_void,
+) {
+    trace_call("glTexImage3D");
+    let unpack_buffer = pixel_unpack_state().pixel_unpack_buffer;
+    let (ifmt2, format2, ty2) = format_translate::conform_upload(
+        internal_format,
+        format,
+        ty,
+        !pixels.is_null() || unpack_buffer != 0,
+        render_caps(),
+    );
+    if ifmt2 != internal_format || format2 != format || ty2 != ty {
+        trace_translation(&format!(
+            "texImage3D format {internal_format:#06x}/{format:#06x}/{ty:#06x} -> {ifmt2:#06x}/{format2:#06x}/{ty2:#06x}"
+        ));
+        note_format_change(
+            "glTexImage3D",
+            (internal_format as u32, format, ty),
+            (ifmt2 as u32, format2, ty2),
+        );
+    }
+    let output_format = pixel_upload_format_for_internal(
+        ifmt2 as u32,
+        format_translate::map_external_format(format2),
+    );
+    let upload = match prepare_pixel_upload_3d(
+        width,
+        height,
+        depth,
+        format2,
+        ty2,
+        output_format,
+        pixels,
+    ) {
+        Some(upload) => upload,
+        None => return,
+    };
+    if upload.format != format2 || upload.ty != ty2 {
+        trace_translation(&format!(
+            "texImage3D pixel format {format2:#06x}/{ty2:#06x} -> {:#06x}/{:#06x}",
+            upload.format, upload.ty
+        ));
+        note_format_change(
+            "glTexImage3D pixel upload",
+            (ifmt2 as u32, format2, ty2),
+            (ifmt2 as u32, upload.format, upload.ty),
+        );
+    }
+    type F = unsafe extern "C" fn(
+        u32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void,
+    );
+    match driver_fn_cached::<F>("glTexImage3D") {
+        Some(call) => {
+            dispatch_pixel_upload(&upload, pixels, |format, ty, data| unsafe {
+                call(
+                    t, level, ifmt2, width, height, depth, border, format, ty, data,
+                )
+            });
+        }
+        None => errors().set(GL_INVALID_OPERATION),
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn glTexSubImage3D(
+    t: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+    format: u32,
+    ty: u32,
+    pixels: *const c_void,
+) {
+    trace_call("glTexSubImage3D");
+    let output_format = bound_texture_pixel_upload_format(t, level, format);
+    let upload = match prepare_pixel_upload_3d(
+        width,
+        height,
+        depth,
+        format,
+        ty,
+        output_format,
+        pixels,
+    ) {
+        Some(upload) => upload,
+        None => return,
+    };
+    type F = unsafe extern "C" fn(
+        u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void,
+    );
+    match driver_fn_cached::<F>("glTexSubImage3D") {
+        Some(call) => {
+            dispatch_pixel_upload(&upload, pixels, |format, ty, data| unsafe {
+                call(t, level, x, y, z, width, height, depth, format, ty, data)
+            });
+        }
         None => errors().set(GL_INVALID_OPERATION),
     }
 }
@@ -2163,8 +3262,8 @@ pub extern "C" fn glPolygonMode(_face: u32, mode: u32) {
 }
 
 /// Functions whose GLES 3.0 signature and behavior match desktop GL closely enough to forward.
-/// Format/enum differences (e.g. BGRA, legacy internal formats) are NOT translated yet;
-/// the driver's own error is surfaced via glGetError.
+/// Texture uploads and other compatibility-sensitive format paths have explicit wrappers above;
+/// remaining unhandled enum differences surface the driver's own error through glGetError.
 macro_rules! forward_all {
     ($( $name:ident ( $($a:ident : $t:ty),* ) $(-> $r:ty)? ; )*) => {
         $(
@@ -2204,9 +3303,6 @@ forward_all! {
     glCullFace(m: u32);
     glDeleteFramebuffers(n: i32, f: *const u32);
     glDeleteRenderbuffers(n: i32, r: *const u32);
-    glDeleteShader(s: u32);
-    glDeleteTextures(n: i32, t: *const u32);
-    glDeleteVertexArrays(n: i32, a: *const u32);
     glDepthFunc(f: u32);
     glDepthMask(m: u8);
     glDetachShader(p: u32, s: u32);
@@ -2234,7 +3330,6 @@ forward_all! {
     glStencilFunc(f: u32, r: i32, m: u32);
     glStencilMask(m: u32);
     glStencilOp(a: u32, b: u32, c: u32);
-    glTexImage3D(t: u32, l: i32, ifmt: i32, w: i32, h: i32, dp: i32, b: i32, f: u32, ty: u32, d: *const c_void);
     glUniform1f(l: i32, a: f32);
     glUniform2f(l: i32, a: f32, b: f32);
     glUniform3f(l: i32, a: f32, b: f32, c: f32);
@@ -2262,7 +3357,6 @@ forward_all! {
                        dst_name: u32, dst_target: u32, dst_level: i32, dst_x: i32, dst_y: i32, dst_z: i32,
                        width: i32, height: i32, depth: i32);
     glGetBufferParameteriv(t: u32, n: u32, v: *mut i32);
-    glTexSubImage3D(t: u32, l: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, f: u32, ty: u32, data: *const c_void);
     glCompressedTexImage2D(t: u32, l: i32, ifmt: u32, w: i32, h: i32, b: i32, size: i32, data: *const c_void);
     glCompressedTexSubImage2D(t: u32, l: i32, x: i32, y: i32, w: i32, h: i32, f: u32, size: i32, data: *const c_void);
     glCopyTexImage2D(t: u32, l: i32, ifmt: u32, x: i32, y: i32, w: i32, h: i32, b: i32);
@@ -2665,29 +3759,34 @@ fn storage_usage(flags: u32) -> u32 {
 
 /// Buffer IDs and immutable storage flags. DYNAMIC_STORAGE_BIT allows subdata
 /// updates but never allows reallocating the store with glBufferData.
-static IMMUTABLE_BUFFERS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// Immutable buffer flags belong to a shareable buffer object, so scope entries by EGL share group
+/// as well as name (different non-sharing contexts can reuse the same numeric name).
+static IMMUTABLE_BUFFERS: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
 
-fn with_immutable<R>(f: impl FnOnce(&mut Vec<(u32, u32)>) -> R) -> R {
+fn with_immutable<R>(f: impl FnOnce(&mut Vec<(usize, u32, u32)>) -> R) -> R {
     let mut g = IMMUTABLE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.as_mut())
 }
 
 fn mark_immutable(buffer: u32, flags: u32) {
     if buffer != 0 {
+        let group = current_gl_share_group_key();
         with_immutable(|v| {
-            v.retain(|(id, _)| *id != buffer);
-            v.push((buffer, flags));
+            v.retain(|(seen_group, id, _)| *seen_group != group || *id != buffer);
+            v.push((group, buffer, flags));
         });
     }
 }
 
 fn is_immutable(buffer: u32) -> bool {
-    with_immutable(|v| v.iter().any(|(id, _)| *id == buffer))
+    let group = current_gl_share_group_key();
+    with_immutable(|v| v.iter().any(|(seen_group, id, _)| *seen_group == group && *id == buffer))
 }
 
 fn immutable_allows_subdata(buffer: u32) -> bool {
-    with_immutable(|v| v.iter().find(|(id, _)| *id == buffer)
-        .map_or(true, |(_, flags)| flags & 0x0100 != 0))
+    let group = current_gl_share_group_key();
+    with_immutable(|v| v.iter().find(|(seen_group, id, _)| *seen_group == group && *id == buffer)
+        .map_or(true, |(_, _, flags)| flags & 0x0100 != 0))
 }
 
 /// `glBufferStorage` -> EXT_buffer_storage when advertised, otherwise a
@@ -2766,16 +3865,77 @@ pub unsafe extern "C" fn glBufferSubData(t: u32, o: isize, size: isize, data: *c
 
 #[no_mangle]
 pub unsafe extern "C" fn glDeleteBuffers(n: i32, b: *const u32) {
-    if n >= 0 && !b.is_null() {
-        with_immutable(|v| {
-            for i in 0..n as usize {
-                let id = *b.add(i);
-                v.retain(|(x, _)| *x != id);
-            }
-        });
-    }
+    let deleted = if n > 0 && !b.is_null() {
+        Some(unsafe { std::slice::from_raw_parts(b, n as usize) }.to_vec())
+    } else {
+        None
+    };
     match driver_fn_cached::<unsafe extern "C" fn(i32, *const u32)>("glDeleteBuffers") {
-        Some(f) => f(n, b),
+        Some(f) => {
+            f(n, b);
+            if let Some(deleted) = deleted {
+                let group = current_gl_share_group_key();
+                with_immutable(|v| v.retain(|(seen_group, id, _)|
+                    *seen_group != group || !deleted.contains(id)));
+                vertex_state::forget_buffers(&deleted);
+                fixed_func::forget_buffers(&deleted);
+                gl::v3_3::forget_buffers(&deleted);
+                if deleted.contains(&pixel_unpack_state().pixel_unpack_buffer) {
+                    set_pixel_unpack_buffer_binding(0);
+                }
+                if deleted.contains(&current_array_buffer()) {
+                    set_array_buffer_binding(0);
+                }
+            }
+        }
+        None => errors().set(GL_INVALID_OPERATION),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glDeleteTextures(n: i32, textures: *const u32) {
+    let deleted = if n > 0 && !textures.is_null() {
+        Some(unsafe { std::slice::from_raw_parts(textures, n as usize) }.to_vec())
+    } else {
+        None
+    };
+    match driver_fn_cached::<unsafe extern "C" fn(i32, *const u32)>("glDeleteTextures") {
+        Some(delete) => {
+            delete(n, textures);
+            if let Some(deleted) = deleted {
+                named_objects::forget_textures(&deleted);
+            }
+        }
+        None => errors().set(GL_INVALID_OPERATION),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glDeleteVertexArrays(n: i32, arrays: *const u32) {
+    let deleted = if n > 0 && !arrays.is_null() {
+        Some(unsafe { std::slice::from_raw_parts(arrays, n as usize) }.to_vec())
+    } else {
+        None
+    };
+    match driver_fn_cached::<unsafe extern "C" fn(i32, *const u32)>("glDeleteVertexArrays") {
+        Some(delete) => {
+            delete(n, arrays);
+            if let Some(deleted) = deleted {
+                vertex_state::forget_vertex_arrays(&deleted);
+            }
+        }
+        None => errors().set(GL_INVALID_OPERATION),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glDeleteShader(shader: u32) {
+    match driver_fn_cached::<unsafe extern "C" fn(u32)>("glDeleteShader") {
+        Some(delete) => {
+            delete(shader);
+            let _ = take_shader_source(shader);
+            clear_logged_failure(&COMPILE_FAILURES_LOGGED, shader);
+        }
         None => errors().set(GL_INVALID_OPERATION),
     }
 }
@@ -2861,6 +4021,8 @@ fn resolve_proc(n: &[u8]) -> *const c_void {
         b"glCompileShader" => glCompileShader as *const c_void,
         b"glTexImage2D" => glTexImage2D as *const c_void,
         b"glTexSubImage2D" => glTexSubImage2D as *const c_void,
+        b"glTexImage3D" => glTexImage3D as *const c_void,
+        b"glTexSubImage3D" => glTexSubImage3D as *const c_void,
         b"glTexParameteri" => glTexParameteri as *const c_void,
         b"glDrawBuffer" => glDrawBuffer as *const c_void,
         b"glReadBuffer" => glReadBuffer as *const c_void,
@@ -2869,6 +4031,9 @@ fn resolve_proc(n: &[u8]) -> *const c_void {
         b"glBufferData" => glBufferData as *const c_void,
         b"glBufferSubData" => glBufferSubData as *const c_void,
         b"glDeleteBuffers" => glDeleteBuffers as *const c_void,
+        b"glDeleteTextures" => glDeleteTextures as *const c_void,
+        b"glDeleteVertexArrays" => glDeleteVertexArrays as *const c_void,
+        b"glDeleteShader" => glDeleteShader as *const c_void,
         b"glBindBuffer" => glBindBuffer as *const c_void,
         b"glDrawRangeElementsBaseVertex" => gl::v3_3::glDrawRangeElementsBaseVertex as *const c_void,
         b"glDrawElementsBaseVertex" => gl::v3_3::glDrawElementsBaseVertex as *const c_void,
@@ -3334,17 +4499,23 @@ pub unsafe extern "C" fn eglMakeCurrent(
     read: *mut c_void,
     ctx: *mut c_void,
 ) -> u32 {
+    let _lifecycle = EGL_CONTEXT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
     let previous = match egl_sym::<unsafe extern "C" fn() -> *mut c_void>(b"eglGetCurrentContext\0") {
         Some(get) => get(),
-        None => std::ptr::null_mut(),
+        None => current_gl_context_key() as *mut c_void,
     };
+    ensure_current_context_tracked(previous as usize);
     let mut z: u32 = 0;
     match egl_sym::<F>(b"eglMakeCurrent\0") {
         Some(f) => {
             let r = f(dpy, draw, read, ctx);
-            if r != 0 && previous != ctx {
-                clear_driver_cache();
+            if r != 0 {
+                note_context_current_transition(previous as usize, ctx as usize);
+                set_current_gl_context(ctx);
+                if previous != ctx {
+                    clear_driver_cache();
+                }
             }
             return r;
         }
@@ -3378,12 +4549,27 @@ egl_export!(eglGetDisplay(display_id: *mut c_void) -> *mut c_void);
 egl_export!(eglInitialize(dpy: *mut c_void, major: *mut i32, minor: *mut i32) -> u32);
 egl_export!(eglTerminate(dpy: *mut c_void) -> u32);
 egl_export!(eglGetConfigs(dpy: *mut c_void, configs: *mut *mut c_void, config_size: i32, num: *mut i32) -> u32);
-egl_export!(eglChooseConfig(dpy: *mut c_void, attrib: *const i32, configs: *mut *mut c_void, config_size: i32, num: *mut i32) -> u32);
 egl_export!(eglGetConfigAttrib(dpy: *mut c_void, config: *mut c_void, attr: i32, value: *mut i32) -> u32);
 egl_export!(eglCreateWindowSurface(dpy: *mut c_void, config: *mut c_void, win: *mut c_void, attrib: *const i32) -> *mut c_void);
 egl_export!(eglCreatePbufferSurface(dpy: *mut c_void, config: *mut c_void, attrib: *const i32) -> *mut c_void);
 egl_export!(eglDestroySurface(dpy: *mut c_void, surface: *mut c_void) -> u32);
-egl_export!(eglDestroyContext(dpy: *mut c_void, ctx: *mut c_void) -> u32);
+#[no_mangle]
+pub unsafe extern "C" fn eglDestroyContext(dpy: *mut c_void, ctx: *mut c_void) -> u32 {
+    let _lifecycle = EGL_CONTEXT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    type F = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+    let current = egl_sym::<unsafe extern "C" fn() -> *mut c_void>(b"eglGetCurrentContext\0")
+        .map(|get| get() as usize)
+        .unwrap_or_else(current_gl_context_key);
+    ensure_current_context_tracked(current);
+    let result = match egl_sym::<F>(b"eglDestroyContext\0") {
+        Some(destroy) => destroy(dpy, ctx),
+        None => 0,
+    };
+    if result != 0 && !ctx.is_null() {
+        note_context_destroyed(ctx as usize);
+    }
+    result
+}
 egl_export!(eglGetCurrentContext() -> *mut c_void);
 egl_export!(eglGetCurrentDisplay() -> *mut c_void);
 egl_export!(eglGetCurrentSurface(readdraw: i32) -> *mut c_void);
@@ -3391,7 +4577,6 @@ egl_export!(eglQuerySurface(dpy: *mut c_void, surface: *mut c_void, attr: i32, v
 egl_export!(eglSwapInterval(dpy: *mut c_void, interval: i32) -> u32);
 egl_export!(eglQueryString(dpy: *mut c_void, name: i32) -> *const u8);
 egl_export!(eglGetError() -> u32);
-egl_export!(eglReleaseThread() -> u32);
 egl_export!(eglBindTexImage(dpy: *mut c_void, surface: *mut c_void, buffer: i32) -> u32);
 egl_export!(eglReleaseTexImage(dpy: *mut c_void, surface: *mut c_void, buffer: i32) -> u32);
 egl_export!(eglSurfaceAttrib(dpy: *mut c_void, surface: *mut c_void, attr: i32, value: i32) -> u32);
@@ -3399,6 +4584,28 @@ egl_export!(eglWaitClient() -> u32);
 egl_export!(eglWaitGL() -> u32);
 egl_export!(eglWaitNative(engine: i32) -> u32);
 egl_export!(eglQueryContext(dpy: *mut c_void, ctx: *mut c_void, attr: i32, value: *mut i32) -> u32);
+
+/// eglReleaseThread clears both EGL's thread-local current context/API and our matching shadows.
+#[no_mangle]
+pub unsafe extern "C" fn eglReleaseThread() -> u32 {
+    let _lifecycle = EGL_CONTEXT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    type F = unsafe extern "C" fn() -> u32;
+    let current = egl_sym::<unsafe extern "C" fn() -> *mut c_void>(b"eglGetCurrentContext\0")
+        .map(|get| get() as usize)
+        .unwrap_or_else(current_gl_context_key);
+    ensure_current_context_tracked(current);
+    let result = match egl_sym::<F>(b"eglReleaseThread\0") {
+        Some(release) => release(),
+        None => 0,
+    };
+    if result != 0 {
+        note_context_current_transition(current, 0);
+        set_current_gl_context(std::ptr::null_mut());
+        set_bound_api(EGL_OPENGL_ES_API);
+        clear_driver_cache();
+    }
+    result
+}
 
 // =============================================================================
 // Context creation: a desktop-GL request has to become an ES request
@@ -3429,10 +4636,21 @@ const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30FB;
 const EGL_CONTEXT_FLAGS: i32 = 0x30FC;
 const EGL_CONTEXT_OPENGL_PROFILE_MASK: i32 = 0x30FD;
 
-/// What the caller *asked* for. Android can only answer with ES, but the lie has to be
-/// consistent: a game that binds EGL_OPENGL_API and then queries it must hear
-/// EGL_OPENGL_API back, or it will reject the context it just got.
-static BOUND_API: AtomicU32 = AtomicU32::new(EGL_OPENGL_ES_API);
+/// What this thread asked to bind. EGL's current API is thread-local even though Android
+/// ultimately binds ES for both requests; a process-global shadow races context creation.
+thread_local! {
+    static BOUND_API: std::cell::Cell<u32> = const {
+        std::cell::Cell::new(EGL_OPENGL_ES_API)
+    };
+}
+
+fn bound_api() -> u32 {
+    BOUND_API.with(|api| api.get())
+}
+
+fn set_bound_api(api: u32) {
+    BOUND_API.with(|bound| bound.set(api));
+}
 
 /// Rewrites a **desktop-GL** context attribute list into one an Android EGL driver can
 /// satisfy. Returns the list and whether anything was rewritten.
@@ -3503,6 +4721,152 @@ unsafe fn read_attrib_list(attribs: *const i32) -> Vec<i32> {
     }
 }
 
+/// EGL config attribute names used by the `eglChooseConfig` fallback below.
+const EGL_ALPHA_SIZE: i32 = 0x3021;
+const EGL_DEPTH_SIZE: i32 = 0x3025;
+const EGL_STENCIL_SIZE: i32 = 0x3026;
+const EGL_SAMPLES: i32 = 0x3031;
+const EGL_SAMPLE_BUFFERS: i32 = 0x3032;
+const EGL_SURFACE_TYPE: i32 = 0x3033;
+const EGL_RENDERABLE_TYPE: i32 = 0x3040;
+
+/// The next, plainer `eglChooseConfig` attribute list to try: `None` when there is nothing
+/// left to relax.
+///
+/// Some drivers answer `EGL_TRUE` with **zero** configs for a list they cannot satisfy,
+/// typically depth 24 plus stencil 8 plus multisampling. Keep the requested depth for as long
+/// as possible: dropping alpha may be enough to find a 24-bit config, and lowering to 16 bits
+/// makes z-fighting more visible in Minecraft's distant geometry.
+///
+/// 1. multisampling and stencil, 2. alpha too while preserving depth,
+/// 3. depth clamped to 16, 4. only the surface and renderable requirements survive.
+fn relax_config_attribs(attribs: &[i32], step: usize) -> Option<Vec<i32>> {
+    if attribs.len() <= 1 {
+        return None; // only EGL_NONE: there is nothing to relax
+    }
+    let dropped: &[i32] = match step {
+        1 => &[EGL_SAMPLES, EGL_SAMPLE_BUFFERS, EGL_STENCIL_SIZE],
+        2..=4 => &[EGL_SAMPLES, EGL_SAMPLE_BUFFERS, EGL_STENCIL_SIZE, EGL_ALPHA_SIZE],
+        _ => return None,
+    };
+    let mut out: Vec<i32> = Vec::with_capacity(attribs.len());
+    let mut i = 0;
+    while i + 1 < attribs.len() {
+        let (key, value) = (attribs[i], attribs[i + 1]);
+        if key == EGL_NONE {
+            break;
+        }
+        if dropped.contains(&key) {
+            i += 2;
+            continue;
+        }
+        if step >= 4 && key != EGL_SURFACE_TYPE && key != EGL_RENDERABLE_TYPE {
+            i += 2;
+            continue;
+        }
+        if key == EGL_DEPTH_SIZE && value > 16 && step == 3 {
+            out.push(key);
+            out.push(16);
+        } else {
+            out.push(key);
+            out.push(value);
+        }
+        i += 2;
+    }
+    out.push(EGL_NONE);
+    if out.len() == 1 {
+        None // nothing survived
+    } else {
+        Some(out)
+    }
+}
+
+/// Reads the actual depth size of the first chosen EGL config when the caller requested one.
+/// This turns a later z-fighting report into an actionable depth-buffer diagnostic instead of
+/// guessing whether the driver matched the 24-bit request or one of our relaxed fallbacks.
+unsafe fn chosen_egl_config_depth(
+    dpy: *mut c_void,
+    configs: *mut *mut c_void,
+    config_size: i32,
+    num: *mut i32,
+) -> Option<i32> {
+    if configs.is_null() || config_size <= 0 || num.is_null() || *num <= 0 {
+        return None;
+    }
+    let config = *configs;
+    if config.is_null() {
+        return None;
+    }
+    let get = egl_sym::<unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut i32) -> u32>(
+        b"eglGetConfigAttrib\0",
+    )?;
+    let mut depth = 0;
+    (get(dpy, config, EGL_DEPTH_SIZE, &mut depth) != 0).then_some(depth)
+}
+
+/// `eglChooseConfig`, with a fallback when the driver matches nothing.
+///
+/// A plain forward returns whatever the driver said, and a driver that matched zero configs
+/// leaves the caller with no context and no explanation - which is what "the OpenGL path
+/// failed" looks like from the launcher. Here a failed match is retried with progressively
+/// plainer requirements, and every retry is logged, so a working context is found when one
+/// exists and a bug report names the list that finally matched.
+#[no_mangle]
+pub unsafe extern "C" fn eglChooseConfig(
+    dpy: *mut c_void,
+    attrib: *const i32,
+    configs: *mut *mut c_void,
+    config_size: i32,
+    num: *mut i32,
+) -> u32 {
+    type F = unsafe extern "C" fn(*mut c_void, *const i32, *mut *mut c_void, i32, *mut i32) -> u32;
+    let Some(f) = egl_sym::<F>(b"eglChooseConfig\0") else {
+        return 0; // EGL_FALSE: nothing to call
+    };
+    let asked = if attrib.is_null() { Vec::new() } else { read_attrib_list(attrib) };
+    let mut step = 0usize;
+    loop {
+        let list = if step == 0 {
+            asked.clone()
+        } else {
+            match relax_config_attribs(&asked, step) {
+                Some(list) => list,
+                None => break,
+            }
+        };
+        let ptr = if list.is_empty() {
+            std::ptr::null()
+        } else {
+            list.as_ptr()
+        };
+        let matched = f(dpy, ptr, configs, config_size, num);
+        let count = if num.is_null() { -1 } else { *num };
+        if matched != 0 && count > 0 {
+            if step > 0 {
+                log(&format!(
+                    "[GLBridge] eglChooseConfig: the requested config matched nothing; retry {step} matched {count}"
+                ));
+            }
+            if let Some(depth) = chosen_egl_config_depth(dpy, configs, config_size, num) {
+                if depth < 24 {
+                    log(&format!(
+                        "[GLBridge] eglChooseConfig: selected config has a {depth}-bit depth buffer at retry step {step}; z-fighting may be more visible"
+                    ));
+                } else {
+                    log(&format!(
+                        "[GLBridge] eglChooseConfig: selected config has a {depth}-bit depth buffer (retry step {step})"
+                    ));
+                }
+            }
+            return matched;
+        }
+        log(&format!("[GLBridge] eglChooseConfig: step {step} matched {count} configs"));
+        step += 1;
+    }
+    log("[GLBridge] eglChooseConfig: no config matched, even with the list relaxed");
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn eglCreateContext(
     dpy: *mut c_void,
@@ -3510,9 +4874,10 @@ pub unsafe extern "C" fn eglCreateContext(
     share: *mut c_void,
     attrib: *const i32,
 ) -> *mut c_void {
+    let _lifecycle = EGL_CONTEXT_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const i32) -> *mut c_void;
     let asked = read_attrib_list(attrib);
-    let (normalized, changed) = normalize_context_attribs(&asked, BOUND_API.load(Ordering::Relaxed));
+    let (normalized, changed) = normalize_context_attribs(&asked, bound_api());
     let list = if changed { normalized } else { asked.clone() };
     let ptr = if list.is_empty() {
         std::ptr::null()
@@ -3529,13 +4894,44 @@ pub unsafe extern "C" fn eglCreateContext(
         log("[GLBridge] normalised context attributes were refused; retrying verbatim");
         let original = if asked.is_empty() { std::ptr::null() } else { asked.as_ptr() };
         if let Some(f) = egl_sym::<F>(b"eglCreateContext\0") {
-            return f(dpy, config, share, original);
+            let ctx = f(dpy, config, share, original);
+            if !ctx.is_null() {
+                note_context_created(ctx, share);
+                return ctx;
+            }
         }
-        return std::ptr::null_mut();
+    }
+    if ctx.is_null() {
+        // Last resorts, in order: the shortest list an ES driver accepts, then no list at
+        // all. A driver that refuses both has refused the config, not the attributes, and
+        // the log above says which config it was given.
+        for version in [3i32, 2i32] {
+            let minimal = [EGL_CONTEXT_VERSION, version, EGL_NONE];
+            if let Some(f) = egl_sym::<F>(b"eglCreateContext\0") {
+                let ctx = f(dpy, config, share, minimal.as_ptr());
+                if !ctx.is_null() {
+                    log(&format!(
+                        "[GLBridge] eglCreateContext: succeeded with a minimal ES {version} attribute list"
+                    ));
+                    note_context_created(ctx, share);
+                    return ctx;
+                }
+            }
+        }
+        if let Some(f) = egl_sym::<F>(b"eglCreateContext\0") {
+            let ctx = f(dpy, config, share, std::ptr::null());
+            if !ctx.is_null() {
+                log("[GLBridge] eglCreateContext: succeeded with no attribute list");
+                note_context_created(ctx, share);
+                return ctx;
+            }
+        }
+        log("[GLBridge] eglCreateContext: refused every attribute list tried");
     }
     if changed && !ctx.is_null() {
         log("[GLBridge] eglCreateContext: desktop-GL attributes rewritten to ES 3");
     }
+    note_context_created(ctx, share);
     ctx
 }
 
@@ -3549,7 +4945,9 @@ pub unsafe extern "C" fn eglBindAPI(api: u32) -> u32 {
         Some(f) => f(asked),
         None => 0x3000, // EGL_NOT_INITIALIZED
     };
-    BOUND_API.store(api, Ordering::Relaxed);
+    if result != 0 {
+        set_bound_api(api);
+    }
     if api == EGL_OPENGL_API {
         log("[GLBridge] eglBindAPI(OPENGL_API) -> bound ES: no desktop GL on Android");
     }
@@ -3559,7 +4957,7 @@ pub unsafe extern "C" fn eglBindAPI(api: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn eglQueryAPI() -> u32 {
     type F = unsafe extern "C" fn() -> u32;
-    let bound = BOUND_API.load(Ordering::Relaxed);
+    let bound = bound_api();
     if bound == EGL_OPENGL_API {
         // Report what the caller bound: it has to recognise its own context.
         return EGL_OPENGL_API;
@@ -3893,6 +5291,247 @@ pub unsafe extern "C" fn eglSwapBuffers(dpy: *mut c_void, surface: *mut c_void) 
     presented
 }
 
+// =============================================================================
+// Telling LWJGL where this library is
+// =============================================================================
+//
+// org.lwjgl.opengl.GL loads its function provider by dlopen-ing "libGLX.so.0",
+// "libGL.so.1" and "libGL.so" - desktop names that do not exist on Android - and
+// when all of them fail it throws. A SONAME of libGL.so does not rescue it: this
+// library is loaded from Java, so it lands in a different linker namespace than
+// the dlopen LWJGL performs, and namespace-scoped soname lookup does not see it.
+//
+// What does work is an absolute path. LWJGL checks that first:
+//
+//     // METHOD 1: absolute path
+//     if (Paths.get(name).isAbsolute()) { return apiCreateLibrary(name); }
+//
+// so setting the org.lwjgl.opengl.libname system property to our own path makes
+// the very first attempt succeed, with no search at all. SDL3 needs the same path
+// through SDL_EGL_LIBRARY and SDL_OPENGL_LIBRARY before its first window/context.
+// JNI_OnLoad runs while the launcher is loading us, early enough for both paths.
+//
+// Existing launcher choices are preserved. Every step is null-checked and wrapped
+// in catch_unwind; RENDERER_PUBLISH_PATH=0 disables both automatic path publications.
+
+const JNI_OK: i32 = 0;
+const JNI_VERSION_1_6: i32 = 0x0001_0006;
+
+// Indices into the JNI function tables, which are arrays of pointers. JNIEnv is
+// a pointer to the table itself, and JavaVM is a pointer to a pointer to it.
+const JNI_GET_ENV: usize = 6;
+const JNI_FIND_CLASS: usize = 6;
+const JNI_EXCEPTION_OCCURRED: usize = 15;
+const JNI_EXCEPTION_CLEAR: usize = 17;
+const JNI_DELETE_LOCAL_REF: usize = 23;
+const JNI_GET_STATIC_METHOD_ID: usize = 113;
+const JNI_CALL_STATIC_OBJECT_METHOD_A: usize = 116;
+const JNI_NEW_STRING_UTF: usize = 167;
+const JNI_GET_STRING_UTF_CHARS: usize = 169;
+const JNI_RELEASE_STRING_UTF_CHARS: usize = 170;
+
+/// `jvalue`: a union of pointer-sized values, passed as an array to the `...A` calls.
+#[repr(C)]
+struct JniValue {
+    data: u64,
+}
+
+/// Entry `index` of a JNI function table. Null when the table is unusable, so every
+/// caller can simply check and give up.
+unsafe fn jni_fn(table: *mut *mut c_void, index: usize) -> *mut c_void {
+    if table.is_null() {
+        return std::ptr::null_mut();
+    }
+    let base = *table as *mut *mut c_void;
+    if base.is_null() {
+        return std::ptr::null_mut();
+    }
+    *base.add(index)
+}
+
+/// The absolute path of the file this code is running from, read from `/proc/self/maps`.
+///
+/// `dladdr` would do, but its `Dl_info` layout differs between libcs, and getting it
+/// wrong in a function that runs during library load is not worth the risk. The maps
+/// file is stable, needs no libc declaration, and is readable everywhere.
+static PATH_LOOKUP_MARKER: u8 = 0;
+
+fn this_library_path() -> Option<String> {
+    // The address of a static in this crate, rather than of a function: casting a
+    // function item to a data pointer is not something Rust allows you to write.
+    let here = &PATH_LOOKUP_MARKER as *const u8 as usize;
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let range = fields.next()?;
+        let mut bounds = range.split('-');
+        let start = usize::from_str_radix(bounds.next()?, 16).ok()?;
+        let end = usize::from_str_radix(bounds.next()?, 16).ok()?;
+        if !(start..end).contains(&here) {
+            continue;
+        }
+        // Everything after the inode is the pathname; it may contain spaces.
+        let path = line.splitn(6, ' ').nth(5)?.trim_start().trim();
+        if path.ends_with(".so") {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+/// Points SDL3 at this renderer unless the launcher explicitly chose another GL/EGL library.
+/// SDL reads these hints before creating its first window/context; JNI_OnLoad runs while the
+/// launcher loads us, so on SDL3-capable launchers this can route the game's calls through the
+/// same bridge the plugin metadata already selected. This does not provide SDL3 itself.
+fn publish_sdl_library_hints(path: &str) {
+    for name in ["SDL_EGL_LIBRARY", "SDL_OPENGL_LIBRARY"] {
+        let configured = std::env::var_os(name)
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        if configured {
+            log(&format!("[GLBridge] publish: {name} is already set; leaving it alone"));
+            continue;
+        }
+        std::env::set_var(name, path);
+        log(&format!("[GLBridge] publish: {name} = {path}"));
+    }
+}
+
+/// Sets `org.lwjgl.opengl.libname` (and the EGL one) to our own path, unless something
+/// has already chosen a GL library.
+unsafe fn publish_library_path(vm: *mut *mut c_void, path: &str) {
+    type GetEnvFn = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_void, i32) -> i32;
+    type FindClassFn = unsafe extern "C" fn(*mut *mut c_void, *const c_char) -> *mut c_void;
+    type ExceptionFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut c_void;
+    type ClearFn = unsafe extern "C" fn(*mut *mut c_void);
+    type DeleteFn = unsafe extern "C" fn(*mut *mut c_void, *mut c_void);
+    type MethodIdFn =
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char, *const c_char) -> *mut c_void;
+    type CallStaticFn =
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut c_void, *const JniValue) -> *mut c_void;
+    type NewStringFn = unsafe extern "C" fn(*mut *mut c_void, *const c_char) -> *mut c_void;
+    type GetCharsFn = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut u8) -> *const c_char;
+    type ReleaseCharsFn = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char);
+
+    let get_env: GetEnvFn = std::mem::transmute(jni_fn(vm, JNI_GET_ENV));
+    let mut raw_env: *mut c_void = std::ptr::null_mut();
+    if get_env(vm, &mut raw_env, JNI_VERSION_1_6) != JNI_OK || raw_env.is_null() {
+        log("[GLBridge] publish: JNI GetEnv unavailable; leaving the LWJGL library name alone");
+        return;
+    }
+    let env = raw_env as *mut *mut c_void;
+
+    let find_class: FindClassFn = std::mem::transmute(jni_fn(env, JNI_FIND_CLASS));
+    let occurred: ExceptionFn = std::mem::transmute(jni_fn(env, JNI_EXCEPTION_OCCURRED));
+    let clear: ClearFn = std::mem::transmute(jni_fn(env, JNI_EXCEPTION_CLEAR));
+    let delete: DeleteFn = std::mem::transmute(jni_fn(env, JNI_DELETE_LOCAL_REF));
+    let method_id: MethodIdFn = std::mem::transmute(jni_fn(env, JNI_GET_STATIC_METHOD_ID));
+    let call_static: CallStaticFn = std::mem::transmute(jni_fn(env, JNI_CALL_STATIC_OBJECT_METHOD_A));
+    let new_string: NewStringFn = std::mem::transmute(jni_fn(env, JNI_NEW_STRING_UTF));
+    let get_chars: GetCharsFn = std::mem::transmute(jni_fn(env, JNI_GET_STRING_UTF_CHARS));
+    let release_chars: ReleaseCharsFn = std::mem::transmute(jni_fn(env, JNI_RELEASE_STRING_UTF_CHARS));
+
+    // A function pointer cannot be cast straight to a data pointer, so null is tested
+    // through its address instead.
+    if [find_class as usize, occurred as usize, clear as usize, delete as usize,
+        method_id as usize, call_static as usize, new_string as usize, get_chars as usize,
+        release_chars as usize]
+        .iter()
+        .any(|address| *address == 0)
+    {
+        log("[GLBridge] publish: the JNI table is missing entries; leaving the name alone");
+        return;
+    }
+
+    let system = find_class(env, c"java/lang/System".as_ptr());
+    if system.is_null() {
+        let _ = occurred(env);
+        clear(env);
+        log("[GLBridge] publish: java/lang/System not found");
+        return;
+    }
+    let get_property = method_id(
+        env,
+        system,
+        c"getProperty".as_ptr(),
+        c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+    );
+    let set_property = method_id(
+        env,
+        system,
+        c"setProperty".as_ptr(),
+        c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+    );
+    if get_property.is_null() || set_property.is_null() {
+        let _ = occurred(env);
+        clear(env);
+        log("[GLBridge] publish: System.getProperty/setProperty not found");
+        return;
+    }
+
+    for key in [c"org.lwjgl.opengl.libname", c"org.lwjgl.egl.libname"] {
+        let key_str = new_string(env, key.as_ptr());
+        if key_str.is_null() {
+            continue;
+        }
+        let args = [JniValue { data: key_str as u64 }];
+        let current = call_static(env, system, get_property, args.as_ptr());
+        let already_set = if current.is_null() {
+            false
+        } else {
+            let chars = get_chars(env, current, std::ptr::null_mut());
+            let set = !chars.is_null()
+                && !std::ffi::CStr::from_ptr(chars).to_str().unwrap_or("").is_empty();
+            if !chars.is_null() {
+                release_chars(env, current, chars);
+            }
+            set
+        };
+        delete(env, current);
+        if already_set {
+            log(&format!("[GLBridge] publish: {} is already set; not overriding it",
+                key.to_str().unwrap_or("?")));
+            delete(env, key_str);
+            continue;
+        }
+        let value = match std::ffi::CString::new(path) {
+            Ok(value) => new_string(env, value.as_ptr()),
+            Err(_) => std::ptr::null_mut(),
+        };
+        if value.is_null() {
+            delete(env, key_str);
+            continue;
+        }
+        let args = [JniValue { data: key_str as u64 }, JniValue { data: value as u64 }];
+        let previous = call_static(env, system, set_property, args.as_ptr());
+        delete(env, previous);
+        delete(env, value);
+        delete(env, key_str);
+        log(&format!("[GLBridge] publish: {} = {path}", key.to_str().unwrap_or("?")));
+    }
+}
+
+/// Runs when a launcher loads this library from Java with `System.load`. Nothing here is
+/// allowed to fail the load: the worst case is that no library path is published.
+#[no_mangle]
+pub extern "C" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
+    if std::env::var("RENDERER_PUBLISH_PATH").as_deref() == Ok("0") {
+        return JNI_VERSION_1_6;
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(path) = this_library_path() else {
+            log("[GLBridge] publish: could not work out our own path from /proc/self/maps");
+            return;
+        };
+        publish_sdl_library_hints(&path);
+        unsafe { publish_library_path(vm as *mut *mut c_void, &path) };
+    }));
+    if outcome.is_err() {
+        log("[GLBridge] JNI_OnLoad: publishing SDL/LWJGL library paths panicked; ignored");
+    }
+    JNI_VERSION_1_6
+}
+
 /// eglGetProcAddress: our GL symbols first, then system EGL.
 #[no_mangle]
 pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *const c_void {
@@ -3968,8 +5607,128 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[test]
+    fn merged_extension_pointers_survive_context_cache_removal() {
+        let _lock = global_test_lock();
+        let previous = current_gl_context_key();
+        let context = 0xE771usize;
+        reset_context_shadows(context);
+        set_current_gl_context(context as *mut c_void);
+
+        let extensions = merged_extensions();
+        assert!(!extensions.is_empty());
+        let pointer = extensions[0].as_ptr();
+        reset_context_shadows(context);
+        let expected = extensions[0]
+            .as_slice()
+            .strip_suffix(&[0u8])
+            .unwrap_or(extensions[0].as_slice());
+        assert_eq!(
+            unsafe { CStr::from_ptr(pointer as *const c_char) }.to_bytes(),
+            expected
+        );
+
+        set_current_gl_context(previous as *mut c_void);
+    }
+
+    #[test]
+    fn egl_destroy_defers_context_shadow_reset_until_last_unbind() {
+        let _lock = global_test_lock();
+        let previous = current_gl_context_key();
+        let context = 0xC0FF_EEusize;
+        reset_context_shadows(context);
+        register_context_share_group(context, 0);
+        set_current_gl_context(context as *mut c_void);
+        ensure_current_context_tracked(context);
+        set_array_buffer_binding(73);
+
+        note_context_destroyed(context);
+        assert_eq!(current_array_buffer(), 73, "a still-current context keeps its shadows");
+        assert!(CONTEXT_LIFECYCLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_destroy
+            .contains(&context));
+
+        note_context_current_transition(context, 0);
+        set_current_gl_context(std::ptr::null_mut());
+        assert!(!CONTEXT_LIFECYCLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_destroy
+            .contains(&context));
+        set_current_gl_context(context as *mut c_void);
+        assert_eq!(current_array_buffer(), 0, "the shadow is cleared after unbinding");
+
+        set_current_gl_context(previous as *mut c_void);
+        reset_context_shadows(context);
+    }
+
     fn name_of(entry: &[u8]) -> &[u8] {
         entry.strip_suffix(&[0u8]).unwrap_or(entry)
+    }
+
+    /// The eglChooseConfig fallback has to give up one requirement at a time, and has to
+    /// stop: a driver that matched nothing must not be asked the same question forever.
+    #[test]
+    fn bound_egl_api_shadow_is_thread_local() {
+        let previous = bound_api();
+        set_bound_api(EGL_OPENGL_API);
+        let child_bound = std::thread::spawn(|| {
+            assert_eq!(bound_api(), EGL_OPENGL_ES_API);
+            set_bound_api(EGL_OPENGL_API);
+            bound_api()
+        })
+        .join()
+        .expect("EGL API shadow test thread");
+        assert_eq!(child_bound, EGL_OPENGL_API);
+        assert_eq!(bound_api(), EGL_OPENGL_API);
+        set_bound_api(previous);
+    }
+
+    #[test]
+    fn config_attribs_relax_one_step_at_a_time() {
+        let asked = [
+            EGL_SURFACE_TYPE, 0x0004,      // EGL_WINDOW_BIT
+            EGL_RENDERABLE_TYPE, 0x0040,   // EGL_OPENGL_ES3_BIT_KHR
+            0x3024, 8,                     // EGL_RED_SIZE
+            EGL_DEPTH_SIZE, 24,
+            EGL_STENCIL_SIZE, 8,
+            EGL_SAMPLE_BUFFERS, 1,
+            EGL_NONE,
+        ];
+        let one = relax_config_attribs(&asked, 1).expect("step 1 relaxes something");
+        assert!(!one.windows(2).any(|pair| pair[0] == EGL_STENCIL_SIZE
+            || pair[0] == EGL_SAMPLE_BUFFERS), "{one:?}");
+        assert!(one.windows(2).any(|pair| pair[0] == EGL_DEPTH_SIZE && pair[1] == 24),
+            "depth is not the first thing to give up: {one:?}");
+
+        let two = relax_config_attribs(&asked, 2).expect("step 2 relaxes alpha");
+        assert!(two.windows(2).any(|pair| pair[0] == EGL_DEPTH_SIZE && pair[1] == 24),
+            "drop alpha before lowering depth: {two:?}");
+        assert!(!two.windows(2).any(|pair| pair[0] == EGL_ALPHA_SIZE), "{two:?}");
+
+        let three = relax_config_attribs(&asked, 3).expect("step 3 lowers depth");
+        assert!(three.windows(2).any(|pair| pair[0] == EGL_DEPTH_SIZE && pair[1] == 16),
+            "depth is only clamped after the 24-bit retries: {three:?}");
+
+        let four = relax_config_attribs(&asked, 4).expect("step 4 keeps only the surface requirements");
+        assert_eq!(four, vec![EGL_SURFACE_TYPE, 0x0004, EGL_RENDERABLE_TYPE, 0x0040, EGL_NONE]);
+
+        assert!(relax_config_attribs(&asked, 5).is_none(), "there is nothing left to relax");
+        assert!(relax_config_attribs(&[EGL_NONE], 1).is_none(), "an empty list cannot be relaxed");
+        assert_eq!(relax_config_attribs(&asked, 1).unwrap().last(), Some(&EGL_NONE),
+            "every list stays terminated");
+    }
+
+    /// The path lookup runs during library load, where a panic would fail the load. It has
+    /// to answer without panicking from a process that is not a shared library at all.
+    #[test]
+    fn this_library_path_answers_without_panicking() {
+        match this_library_path() {
+            Some(path) => assert!(path.ends_with(".so"), "a library path was {path}"),
+            None => {} // a test binary is not a .so, so this is the expected answer here
+        }
     }
 
     #[test]
@@ -3989,7 +5748,7 @@ mod tests {
     fn claimed_gl_version_follows_the_driver_underneath() {
         let caps = crate::gles3::caps();
         let expected: (i32, i32, &str, &str) = if !caps.valid {
-            (4, 5, "4.5 (Core Profile) RustGL", "4.50")
+            (3, 3, "3.3 (Core Profile) RustGL", "3.30")
         } else {
             match (caps.es_major, caps.es_minor) {
                 (major, minor) if (major, minor) >= (3, 2) => {
@@ -4266,15 +6025,16 @@ mod tests {
         let _lock = global_test_lock();
         // The regression this guards: driver_fn used to run dlsym (plus a CString malloc)
         // on every forwarded GL call, so a draw-heavy frame paid it per draw. The cache is
-        // keyed by the name, so repeated lookups must not re-resolve. The checks are scoped
-        // to this entry: other tests fill the same cache and run in parallel.
-        fn cached(name: &[u8]) -> Option<usize> {
+        // keyed by context and name, so repeated lookups must not re-resolve. The checks are
+        // scoped to this entry: other tests fill the same cache and run in parallel.
+        fn cached(name: &'static [u8]) -> Option<usize> {
             // Scoped so the guard is released before the next lookup takes its own.
+            let key = (current_gl_context_key(), name);
             DRIVER_CACHE
                 .read()
                 .unwrap()
                 .as_ref()
-                .and_then(|cache| cache.get(name).copied())
+                .and_then(|cache| cache.get(&key).copied())
         }
         let _ = driver_fn_cached::<unsafe extern "C" fn(u32)>("glCullFace");
         let after_first = cached(b"glCullFace");
@@ -4307,11 +6067,12 @@ mod tests {
         let _lock = global_test_lock();
         driver_fn_cached::<unsafe extern "C" fn(u32)>("glCullFace");
         clear_driver_cache();
+        let key = (current_gl_context_key(), &b"glCullFace"[..]);
         let still_cached = DRIVER_CACHE
             .read()
             .unwrap()
             .as_ref()
-            .and_then(|cache| cache.get(&b"glCullFace"[..]).copied());
+            .and_then(|cache| cache.get(&key).copied());
         assert!(still_cached.is_none());
     }
 
@@ -4393,6 +6154,7 @@ mod tests {
             "glReadBuffer", "glClearColor",
             "glClear", "glViewport", "glEnable", "glDisable", "glDepthRange", "glClearDepth",
             "glTexParameteri", "glTexParameterf", "glTexParameteriv", "glTexParameterfv",
+            "glTexImage3D", "glTexSubImage3D",
             "glPixelStorei", "glBindBuffer", "glRenderbufferStorage", "glBufferStorage",
             "glBufferData", "glBufferSubData", "glDeleteBuffers", "glDrawArrays",
             "glShaderSource", "glDrawBuffer", "glMapBuffer", "glPolygonMode",
@@ -4407,19 +6169,234 @@ mod tests {
     }
 
     #[test]
-    fn unpack_state_is_tracked_without_querying_the_driver() {
-        // Default is a tight copy.
-        assert!(unpack_is_tight(), "fresh state must be tight");
-        for (set, pname) in [
-            (set_unpack_row_length as fn(i32), 0x0CF2u32),
-            (set_unpack_skip_rows, 0x0CF3),
-            (set_unpack_skip_pixels, 0x0CF4),
-        ] {
-            set(7);
-            assert!(!unpack_is_tight(), "pname 0x{pname:04X} must affect the upload path");
-            track_pixel_store(pname, 0);
-            assert!(unpack_is_tight(), "pname 0x{pname:04X} must be resettable");
-        }
+    fn pixel_unpack_shadow_accepts_only_valid_pixel_store_values() {
+        let mut state = PixelUnpackState::default();
+        assert_eq!(state, PixelUnpackState::default());
+        apply_pixel_store(&mut state, GL_UNPACK_ROW_LENGTH, 7);
+        apply_pixel_store(&mut state, GL_UNPACK_IMAGE_HEIGHT, 9);
+        apply_pixel_store(&mut state, GL_UNPACK_SKIP_ROWS, 2);
+        apply_pixel_store(&mut state, GL_UNPACK_SKIP_PIXELS, 3);
+        apply_pixel_store(&mut state, GL_UNPACK_SKIP_IMAGES, 4);
+        apply_pixel_store(&mut state, GL_UNPACK_ALIGNMENT, 1);
+        assert_eq!(state.row_length, 7);
+        assert_eq!(state.image_height, 9);
+        assert_eq!(state.skip_rows, 2);
+        assert_eq!(state.skip_pixels, 3);
+        assert_eq!(state.skip_images, 4);
+        assert_eq!(state.alignment, 1);
+
+        // The driver rejects these, so the shadow must retain the previous valid values.
+        apply_pixel_store(&mut state, GL_UNPACK_ROW_LENGTH, -1);
+        apply_pixel_store(&mut state, GL_UNPACK_IMAGE_HEIGHT, -1);
+        apply_pixel_store(&mut state, GL_UNPACK_SKIP_ROWS, -1);
+        apply_pixel_store(&mut state, GL_UNPACK_SKIP_PIXELS, -1);
+        apply_pixel_store(&mut state, GL_UNPACK_SKIP_IMAGES, -1);
+        apply_pixel_store(&mut state, GL_UNPACK_ALIGNMENT, 3);
+        assert_eq!(state.row_length, 7);
+        assert_eq!(state.image_height, 9);
+        assert_eq!(state.skip_rows, 2);
+        assert_eq!(state.skip_pixels, 3);
+        assert_eq!(state.skip_images, 4);
+        assert_eq!(state.alignment, 1);
+    }
+
+    #[test]
+    fn bgr_upload_conversion_packs_default_aligned_rows_tightly() {
+        let source = [1, 2, 3, 0xAA, 4, 5, 6]; // two 1-pixel rows, 4-byte alignment
+        let converted = swizzle_pixel_upload_bytes(
+            &source,
+            1,
+            2,
+            3,
+            3,
+            PixelUnpackState::default(),
+        )
+        .expect("the aligned source covers both rows");
+        assert_eq!(converted, vec![3, 2, 1, 6, 5, 4]);
+    }
+
+    #[test]
+    fn bgra_upload_conversion_packs_eight_byte_aligned_rows_tightly() {
+        let state = PixelUnpackState { alignment: 8, ..PixelUnpackState::default() };
+        let source = [1, 2, 3, 4, 0xAA, 0xBB, 0xCC, 0xDD, 5, 6, 7, 8];
+        let converted =
+            swizzle_pixel_upload_bytes(&source, 1, 2, 4, 4, state).expect("valid padded rows");
+        assert_eq!(converted, vec![3, 2, 1, 4, 7, 6, 5, 8]);
+    }
+
+    #[test]
+    fn bgr_upload_matches_texture_storage_channel_count() {
+        let state = PixelUnpackState::default();
+        let expanded = swizzle_pixel_upload_bytes(&[1, 2, 3], 1, 1, 3, 4, state)
+            .expect("RGB source can expand to RGBA storage");
+        assert_eq!(expanded, vec![3, 2, 1, 255]);
+        let expanded_layout = pixel_upload_layout(1, 1, 3, 4, state)
+            .expect("RGB source can be repacked as RGBA");
+        assert_eq!(expanded_layout.source_span, 3);
+        assert_eq!(expanded_layout.output_size, 4);
+
+        let reduced = swizzle_pixel_upload_bytes(&[1, 2, 3, 4], 1, 1, 4, 3, state)
+            .expect("RGBA source can be reduced to RGB storage");
+        assert_eq!(reduced, vec![3, 2, 1]);
+
+        assert_eq!(
+            pixel_upload_format_for_internal(0x8058 /* GL_RGBA8 */, format_translate::GL_RGB),
+            format_translate::GL_RGBA
+        );
+        assert_eq!(
+            pixel_upload_format_for_internal(0x8051 /* GL_RGB8 */, format_translate::GL_RGBA),
+            format_translate::GL_RGB
+        );
+        assert_eq!(
+            pixel_upload_format_for_internal(
+                format_translate::GL_RGBA,
+                format_translate::GL_RGB,
+            ),
+            format_translate::GL_RGBA,
+            "unsized internal RGBA must not be narrowed to the source BGR format"
+        );
+        assert_eq!(
+            pixel_upload_format_for_internal(
+                format_translate::GL_RGB,
+                format_translate::GL_RGBA,
+            ),
+            format_translate::GL_RGB
+        );
+    }
+
+    #[test]
+    fn bgr_upload_conversion_applies_row_length_and_skip_offsets() {
+        let state = PixelUnpackState {
+            row_length: 3,
+            skip_rows: 1,
+            skip_pixels: 1,
+            ..PixelUnpackState::default()
+        };
+        let mut source = vec![0; 30];
+        source[15..18].copy_from_slice(&[1, 2, 3]);
+        source[27..30].copy_from_slice(&[4, 5, 6]);
+        let converted =
+            swizzle_pixel_upload_bytes(&source, 1, 2, 3, 3, state).expect("skip span is present");
+        assert_eq!(converted, vec![3, 2, 1, 6, 5, 4]);
+    }
+
+    #[test]
+    fn overlapping_unpack_rows_are_normalized_to_a_tight_buffer() {
+        let state = PixelUnpackState {
+            row_length: 1,
+            alignment: 1,
+            ..PixelUnpackState::default()
+        };
+        let source = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let converted =
+            swizzle_pixel_upload_bytes(&source, 2, 2, 3, 3, state).expect("overlapping rows");
+        assert_eq!(converted, vec![3, 2, 1, 6, 5, 4, 6, 5, 4, 9, 8, 7]);
+    }
+
+    #[test]
+    fn bgr_3d_upload_honors_row_length_image_height_and_all_skips() {
+        let state = PixelUnpackState {
+            row_length: 3,
+            image_height: 3,
+            skip_rows: 1,
+            skip_pixels: 1,
+            skip_images: 1,
+            alignment: 1,
+            ..PixelUnpackState::default()
+        };
+        let layout = pixel_upload_layout_3d(1, 2, 2, 3, 3, state).expect("valid 3D layout");
+        assert_eq!(layout.first_pixel, 39);
+        assert_eq!(layout.row_stride, 9);
+        assert_eq!(layout.image_stride, 27);
+        assert_eq!(layout.source_span, 78);
+        let mut source = vec![0; layout.source_span];
+        source[39..42].copy_from_slice(&[1, 2, 3]);
+        source[48..51].copy_from_slice(&[4, 5, 6]);
+        source[66..69].copy_from_slice(&[7, 8, 9]);
+        source[75..78].copy_from_slice(&[10, 11, 12]);
+        let converted =
+            swizzle_pixel_upload_bytes_3d(&source, 1, 2, 2, 3, 3, state).expect("covered source span");
+        assert_eq!(converted, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]);
+    }
+
+    #[test]
+    fn pbo_upload_treats_the_pointer_as_an_offset_and_maps_the_full_unpack_span() {
+        let offset = 0x1234usize as *const c_void;
+        assert_eq!(pbo_map_range(offset, 78), Some((0x1234, 78)));
+        assert_eq!(pbo_map_range(std::ptr::null(), 24), Some((0, 24)));
+    }
+
+    #[test]
+    fn overlapping_3d_unpack_images_are_normalized_to_tight_storage() {
+        let state = PixelUnpackState {
+            row_length: 2,
+            image_height: 1,
+            alignment: 1,
+            ..PixelUnpackState::default()
+        };
+        let source: Vec<u8> = (1..=18).collect();
+        let converted =
+            swizzle_pixel_upload_bytes_3d(&source, 2, 2, 2, 3, 3, state).expect("overlapping slices");
+        assert_eq!(
+            converted,
+            vec![
+                3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10, 9, 8, 7, 12, 11, 10, 15, 14, 13,
+                18, 17, 16,
+            ]
+        );
+    }
+
+    #[test]
+    fn unpack_and_binding_shadows_are_context_scoped_and_reset_on_context_reuse() {
+        let _lock = global_test_lock();
+        let previous = current_gl_context_key();
+        let context_a = 0xA11usize;
+        let context_b = 0xB22usize;
+        reset_context_shadows(context_a);
+        reset_context_shadows(context_b);
+
+        set_current_gl_context(context_a as *mut c_void);
+        set_array_buffer_binding(17);
+        set_current_program_shadow(23);
+        track_pixel_store(GL_UNPACK_ROW_LENGTH, 5);
+        set_pixel_unpack_buffer_binding(31);
+        errors().set(GL_INVALID_ENUM);
+
+        set_current_gl_context(context_b as *mut c_void);
+        assert_eq!(current_array_buffer(), 0);
+        assert_eq!(current_program(), 0);
+        assert_eq!(pixel_unpack_state(), PixelUnpackState::default());
+        assert_eq!(errors().take(), 0);
+        set_array_buffer_binding(29);
+        set_current_program_shadow(41);
+        track_pixel_store(GL_UNPACK_ROW_LENGTH, 2);
+        set_pixel_unpack_buffer_binding(37);
+        errors().set(GL_INVALID_OPERATION);
+
+        set_current_gl_context(context_a as *mut c_void);
+        assert_eq!(current_array_buffer(), 17);
+        assert_eq!(current_program(), 23);
+        assert_eq!(pixel_unpack_state().row_length, 5);
+        assert_eq!(pixel_unpack_state().pixel_unpack_buffer, 31);
+        assert_eq!(errors().take(), GL_INVALID_ENUM);
+        set_current_gl_context(context_b as *mut c_void);
+        assert_eq!(current_array_buffer(), 29);
+        assert_eq!(current_program(), 41);
+        assert_eq!(pixel_unpack_state().row_length, 2);
+        assert_eq!(pixel_unpack_state().pixel_unpack_buffer, 37);
+        assert_eq!(errors().take(), GL_INVALID_OPERATION);
+
+        // eglCreateContext calls this when a driver recycles an opaque context handle.
+        reset_context_shadows(context_a);
+        set_current_gl_context(context_a as *mut c_void);
+        assert_eq!(current_array_buffer(), 0);
+        assert_eq!(current_program(), 0);
+        assert_eq!(pixel_unpack_state(), PixelUnpackState::default());
+        assert_eq!(errors().take(), 0);
+
+        set_current_gl_context(previous as *mut c_void);
+        reset_context_shadows(context_a);
+        reset_context_shadows(context_b);
     }
 
     #[test]
@@ -4471,6 +6448,20 @@ mod tests {
         assert!(!super::probe_shader_target_is_es_for_test("4.6 (Core Profile) Mesa 24.3"));
         assert!(!super::probe_shader_target_is_es_for_test("4.5 (Core Profile) NVIDIA Corp"));
         assert!(!super::probe_shader_target_is_es_for_test("4.5 (Core Profile) RustGL"));
+
+        let es = gles3::GlesCapabilities {
+            valid: true,
+            version_string: "OpenGL ES 3.2 Mesa".into(),
+            ..Default::default()
+        };
+        let desktop = gles3::GlesCapabilities {
+            valid: true,
+            version_string: "4.5 (Core Profile) Mesa".into(),
+            ..Default::default()
+        };
+        assert!(shader_target_is_es_from_caps(&es));
+        assert!(!shader_target_is_es_from_caps(&desktop));
+        assert!(shader_target_is_es_from_caps(&gles3::GlesCapabilities::default()));
     }
 
     #[test]
@@ -4481,6 +6472,39 @@ mod tests {
         assert!(!version_supports_vertex_attrib_binding(false, 4, 2));
         assert!(version_supports_vertex_attrib_binding(false, 4, 3));
         assert!(version_supports_vertex_attrib_binding(false, 4, 5));
+    }
+
+    #[test]
+    fn vertex_attrib_binding_uses_the_current_api_capabilities() {
+        let es30 = gles3::GlesCapabilities {
+            valid: true,
+            es_major: 3,
+            es_minor: 0,
+            version_string: "OpenGL ES 3.0 Mesa".into(),
+            ..Default::default()
+        };
+        let es31 = gles3::GlesCapabilities {
+            es_minor: 1,
+            version_string: "OpenGL ES 3.1 Mesa".into(),
+            ..es30.clone()
+        };
+        let desktop42 = gles3::GlesCapabilities {
+            valid: true,
+            es_major: 4,
+            es_minor: 2,
+            version_string: "4.2 (Core Profile) Mesa".into(),
+            ..Default::default()
+        };
+        let desktop43 = gles3::GlesCapabilities {
+            es_minor: 3,
+            version_string: "4.3 (Core Profile) Mesa".into(),
+            ..desktop42.clone()
+        };
+        assert!(!capabilities_support_vertex_attrib_binding(&es30));
+        assert!(capabilities_support_vertex_attrib_binding(&es31));
+        assert!(!capabilities_support_vertex_attrib_binding(&desktop42));
+        assert!(capabilities_support_vertex_attrib_binding(&desktop43));
+        assert!(!capabilities_support_vertex_attrib_binding(&gles3::GlesCapabilities::default()));
     }
 
     #[test]
@@ -4506,6 +6530,40 @@ mod tests {
         assert_eq!(map_default_framebuffer_buffer(0, true, 0), 0); // GL_NONE
         assert_eq!(map_default_framebuffer_buffer(GL_BACK, true, 0), GL_BACK);
         assert_eq!(map_default_framebuffer_buffer(0x8CE0, true, 0), 0x8CE0); // GL_COLOR_ATTACHMENT0
+    }
+
+    #[test]
+    fn sdl_library_hints_fill_missing_values_and_preserve_launcher_overrides() {
+        let _lock = global_test_lock();
+        let previous_egl = std::env::var_os("SDL_EGL_LIBRARY");
+        let previous_gl = std::env::var_os("SDL_OPENGL_LIBRARY");
+        std::env::remove_var("SDL_EGL_LIBRARY");
+        std::env::set_var("SDL_OPENGL_LIBRARY", "/launcher/explicit/libGL.so");
+
+        publish_sdl_library_hints("/plugin/librustgl.so");
+        let egl = std::env::var_os("SDL_EGL_LIBRARY");
+        let gl = std::env::var_os("SDL_OPENGL_LIBRARY");
+
+        if let Some(value) = previous_egl {
+            std::env::set_var("SDL_EGL_LIBRARY", value);
+        } else {
+            std::env::remove_var("SDL_EGL_LIBRARY");
+        }
+        if let Some(value) = previous_gl {
+            std::env::set_var("SDL_OPENGL_LIBRARY", value);
+        } else {
+            std::env::remove_var("SDL_OPENGL_LIBRARY");
+        }
+
+        assert_eq!(egl.as_deref(), Some(std::ffi::OsStr::new("/plugin/librustgl.so")));
+        assert_eq!(gl.as_deref(), Some(std::ffi::OsStr::new("/launcher/explicit/libGL.so")));
+    }
+
+    #[test]
+    fn shader_translation_cache_key_includes_measured_gles_version() {
+        assert_ne!(shader_translation_target(true, 0, (3, 0)), shader_translation_target(true, 0, (3, 1)));
+        assert_ne!(shader_translation_target(true, 0, (3, 1)), shader_translation_target(true, 0, (3, 2)));
+        assert_ne!(shader_translation_target(true, 0, (3, 2)), shader_translation_target(false, 0, (3, 2)));
     }
 
     #[test]

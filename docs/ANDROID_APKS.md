@@ -1,9 +1,11 @@
-# RustGL universal renderer plugin APK
+# RustGL 32-bit and 64-bit renderer plugin APKs
 
-One installable APK (`rustgl-universal-<version>.apk`) carries `librustgl.so`
-for **arm64-v8a, armeabi-v7a, x86 and x86_64** and speaks every renderer-plugin
-contract in use, so the same file is picked up by the different launchers
-instead of only one of them.
+The release provides two installable APKs with the same package name and plugin
+contracts: `rustgl-32bit-<version>.apk` contains **armeabi-v7a + x86**;
+`rustgl-64bit-<version>.apk` contains **arm64-v8a + x86_64**. Choose according
+to the Android/launcher process bitness, not just CPU hardware. A 32-bit Android
+system or launcher on an arm64 phone must use the 32-bit APK; a 64-bit process
+should use the 64-bit APK.
 
 | Contract | Meta-data | Launchers that read it |
 |---|---|---|
@@ -30,9 +32,12 @@ inside the launcher: the activity only explains the plugin and holds no settings
 
 ## Install
 
-1. Download `rustgl-universal-<version>.apk` from
-   <https://github.com/kushaladhikari982648-lgtm/RustGL-for-Gurkha-launcher/releases/latest>
-   and check it against `SHA256SUMS` of the same release.
+1. Check the bitness of the Android/launcher process that will load the
+   renderer (not just whether the CPU is 64-bit). Install
+   `rustgl-32bit-<version>.apk` for a 32-bit process, or
+   `rustgl-64bit-<version>.apk` for a 64-bit process. They are in the same release:
+   <https://github.com/kushaladhikari982648-lgtm/RustGL/releases/latest>.
+   Verify the chosen APK against `SHA256SUMS` from that release.
 2. Allow installation from your browser or file manager if Android asks.
 3. Install it, then **fully close and reopen the launcher** (plugin lists are
    cached per process).
@@ -49,8 +54,9 @@ one loads the same `librustgl.so`; the v2 entry additionally lets you turn
 the launcher.
 
 Requirements: **Android 8.0 (API 26) or newer** and real **OpenGL ES 3**
-support. Android picks the ABI of the *launcher process*, not of the CPU: a
-32-bit launcher on a 64-bit phone uses the armeabi-v7a build.
+support. Use the APK matching the process that loads the renderer: a 32-bit
+system or launcher on a 64-bit phone needs the 32-bit APK and its
+`armeabi-v7a`/`x86` library.
 
 ## If it does not work on a Mali GPU
 
@@ -72,9 +78,29 @@ From 0.3.0-gurkha.10 the claim follows the driver:
 | OpenGL ES 3.0 | GL 3.3 / GLSL 3.30 |
 | older | GL 2.1 / GLSL 1.20 |
 
-The advertised extension list was already gated the same way - `GL_ARB_compute_shader`,
-`GL_ARB_shader_image_load_store` and `GL_ARB_multi_draw_indirect` only appear when the
-driver has the ES feature behind them - so the claim and the extension list now agree.
+That version mismatch is a concrete compatibility defect and a plausible explanation for a
+Mali-vs-PowerVR difference, not a confirmed root cause for every report. No affected-device
+`GL_VERSION` or shader compiler log is available here; Mali families and driver builds vary,
+so a failing device still needs its startup capability line and compile/link errors to diagnose.
+
+The extension list is measured from the current context. An early query made before
+`eglMakeCurrent` no longer freezes an empty capability probe: the bridge retries after a
+context switch, and extension aliases are rebuilt for that context. Until the real probe is
+available it uses a conservative GL 3.3 / GLSL 3.30 claim rather than telling an unseen GPU
+that it can do 4.5 compute/image paths.
+
+The ES 3.0 tier also has instanced draws, uniform buffer objects and mapped-buffer ranges in
+core. Those aliases are now exposed at ES 3.0 instead of being incorrectly hidden until ES
+3.1 (or incorrectly inferred from an unrelated VAO extension). Explicit uniform locations
+are no longer advertised unless the driver reports the required extension, and a non-null
+GLES `glTextureBarrier` stub no longer counts as support. These capability checks matter for
+older Mali parts whose driver reports ES 3.0 or 3.1.
+
+The GLSL translator also strips quotes from `#error` messages in inactive preprocessor
+branches. This guards the reported Mali lexer failure mode in Sodium's vertex-compression
+guard; it has not been reproduced on physical Mali hardware in this work. A regression
+fixture verifies the rewrite and compiles the shape in the Mesa GLES smoke suite, but that is
+not a substitute for testing on the affected GPU.
 
 **What to send if it still fails.** The renderer logs this once, at startup:
 
@@ -90,6 +116,13 @@ cannot do this" and "the translation emitted something wrong".
 Honest limit: this change was reasoned from the code and from what each ES version can
 back. No Mali device was available here, so while it removes a claim that was false on
 those parts, it has not been run on one.
+
+## If LWJGL says "There is no OpenGL context management API available"
+
+That is a library-name problem, not a GPU one, and it is answered in
+[`docs/POJAV_EGL_LWJGL.md`](POJAV_EGL_LWJGL.md) - including the EGL sequence, the value each
+call has to return, and the debug flags. From 0.3.0-gurkha.11 the library is linked with
+`-Wl,-soname,libGL.so`, which is what lets LWJGL find it without configuration.
 
 ## If it crashes on a 64-bit phone but works on a 32-bit one
 
@@ -204,11 +237,12 @@ Zalith truncates values at the second `=`. If you use the v1 entry on Minecraft
   1.7.10-1.12.2 (GLSL 120, `gl_FragData` MRT, `texture2DLod`) have their
   fixed-function builtins translated onto attributes and uniforms this renderer
   feeds from the arrays and matrix stacks it tracks; Iris and Sodium packs
-  (GLSL 330) are passed through untouched. Packs that need geometry,
-  tessellation, compute, image load/store or SSBOs are rejected with a logged
-  reason - ES 3.x has no equivalent, so they cannot work here. No pack has been
-  run end to end on a device: what CI proves is that twenty shader dialects,
-  six of them pack dialects, compile on a real GLES driver.
+  (GLSL 330) are passed through untouched. Geometry and tessellation stages are
+  unsupported. Basic compute shaders are translated only on a measured ES 3.1/3.2
+  context; ES 3.0 rejects them, and image-load/store/SSBO aliases are gated by driver
+  support. This is not full desktop GL 4.x parity. No pack has been run end to end on
+  a device: CI compiles 25 fixtures on Mesa GLES, including six pack dialects and the
+  Mali inactive-`#error` compiler quirk.
 
 ## Minecraft 26.x
 
@@ -219,7 +253,7 @@ differently for this plugin.
 |---|---|---|
 | **26.1, 26.2** | Still GLFW for the window and OpenGL for rendering | The same path as 1.21.x. Nothing 26-specific is known to be missing; if it fails, the log says which entry point was missing. |
 | **26.2+** | An **experimental Vulkan renderer**, chosen in *Options -> Video Settings -> Graphics API* | It needs Vulkan 1.2 with dynamic rendering and push descriptors, and falls back to OpenGL where that is missing [1](https://www.minecraft.net/en-us/article/minecraft-26-2-snapshot-1). A GE8300 has no usable Vulkan 1.2, so the game picks OpenGL by itself. To force it on a device whose Vulkan driver is present but bad, set `preferredGraphicsBackend:"opengl"` in the instance's `options.txt` - the same fix Mojang documented for 26.2 Pre-Release 1 [2](https://endgametools.com/en/minecraft/news/minecraft-vulkan). This plugin is the OpenGL path; it cannot serve the Vulkan one. |
-| **26.3+** | Window, input and platform integration moved from **GLFW to SDL3** [3](https://www.minecraft.net/en-us/article/minecraft-26-3-snapshot-4) | This plugin provides GL and EGL, not a windowing backend. The **launcher** has to supply SDL3 (as it supplies a GLFW stub today) and point it at this library: SDL3 reads `SDL_EGL_LIBRARY` and `SDL_OPENGL_LIBRARY` hints for that [4](https://wiki.libsdl.org/SDL3/SDL_HINT_EGL_LIBRARY). Prepared for it: our EGL now also answers the platform entry points SDL3 tries first - `eglGetPlatformDisplay`, `eglGetPlatformDisplayEXT` and `eglCreatePlatformWindowSurface(EXT)` - each forwarding to the system EGL and falling back to the EGL 1.4 spelling when the driver does not have it [5](https://github.com/spurious/SDL-mirror/blob/master/src/video/SDL_egl.c). |
+| **26.3+** | Window, input and platform integration moved from **GLFW to SDL3** [3](https://www.minecraft.net/en-us/article/minecraft-26-3-snapshot-4) | This plugin provides GL and EGL, not a windowing backend. The **launcher** has to supply SDL3 (as it supplies a GLFW stub today); RustGL fills unset `SDL_EGL_LIBRARY` and `SDL_OPENGL_LIBRARY` hints with its own path when loaded early, while explicit launcher paths are preserved [4](https://wiki.libsdl.org/SDL3/SDL_HINT_EGL_LIBRARY). Prepared for it: our EGL now also answers the platform entry points SDL3 tries first - `eglGetPlatformDisplay`, `eglGetPlatformDisplayEXT` and `eglCreatePlatformWindowSurface(EXT)` - each forwarding to the system EGL and falling back to the EGL 1.4 spelling when the driver does not have it [5](https://github.com/spurious/SDL-mirror/blob/master/src/video/SDL_egl.c). |
 
 **For 26.3+, see [`docs/SDL3_LAUNCHERS.md`](SDL3_LAUNCHERS.md)**: what the launcher has to
 supply, the `SDL_EGL_LIBRARY` hint that points SDL3 at this renderer, and the state of
@@ -270,4 +304,9 @@ data - it only removes the renderer entry. Verify any download against
   `cd rustgl && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 build
   --release -p gl-compat`, then copy the libraries to
   `artifacts/rustgl/<abi>/` and run `python3 tools/package_apk.py --sdk
-  $ANDROID_HOME`, followed by `python3 tools/verify_apk.py` on the result.
+  $ANDROID_HOME`. Verify both outputs:
+
+  ```sh
+  python3 tools/verify_apk.py artifacts/release/rustgl-32bit-*.apk --sdk "$ANDROID_HOME"
+  python3 tools/verify_apk.py artifacts/release/rustgl-64bit-*.apk --sdk "$ANDROID_HOME"
+  ```
